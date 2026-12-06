@@ -816,8 +816,15 @@ mod tests {
     fn index(rels: &[&str]) -> IndexData {
         let mut data = IndexData::default();
         for rel in rels {
-            let record =
-                crate::data::FileRecord { mtime: 0, size: 0, hash: [0; 32], symbols: Vec::new(), ignored: false };
+            let record = crate::data::FileRecord {
+                mtime: 0,
+                size: 0,
+                hash: [0; 32],
+                symbols: Vec::new(),
+                facts: Default::default(),
+                occurrences: Vec::new(),
+                ignored: false,
+            };
             let (entry, symbols) = FileEntry::new(Path::new("/p").join(rel), (*rel).to_owned(), record);
             data.insert(entry, symbols);
         }

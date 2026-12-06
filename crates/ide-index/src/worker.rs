@@ -1049,6 +1049,7 @@ impl Shared {
                     kind: d.kind,
                     container: None,
                     range: d.range,
+                    definition: false,
                     bases: vec![],
                 });
             }
@@ -1061,6 +1062,7 @@ impl Shared {
                     kind: SymbolKind::Class,
                     container: None,
                     range,
+                    definition: false,
                     bases: vec![],
                 });
             }

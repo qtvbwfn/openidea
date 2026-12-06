@@ -27,7 +27,12 @@ import {
   type ConsoleRuleMatch,
   type PluginConsoleLinkMatch,
 } from "@/ui/consoleRules";
-import { useConsoleCommands, useConsoleLinks, useConsoleRules, useOccurrenceNavigator } from "@/workbench/contributions";
+import {
+  useConsoleCommands,
+  useConsoleLinks,
+  useConsoleRules,
+  useOccurrenceNavigator,
+} from "@/workbench/contributions";
 import type { ConsoleLine, ConsoleModel } from "./console";
 import { findOutputLinks, type OutputLink } from "./links";
 import { debugConsoleUrl, openTarget, openUrl } from "./navigate";

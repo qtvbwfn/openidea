@@ -125,11 +125,6 @@ export function categoryOf(kind: string): string {
   return useRunConfigTypes.getState().types.get(kind)?.group ?? KIND_CATEGORIES[kind] ?? "Others";
 }
 
-export function kindLabel(kind: string): string {
-  const type = useRunConfigTypes.getState().types.get(kind);
-  return type?.label ?? KIND_LABELS[kind] ?? (kind ? kind[0]!.toUpperCase() + kind.slice(1) : "Other");
-}
-
 export function configIcon(config: Pick<RunConfig, "kind" | "isTest"> & { id?: string }): string {
   if (config.isTest) return "check";
   switch (config.kind) {

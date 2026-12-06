@@ -21,6 +21,17 @@ import {
 import { ServicesTreeView } from "./ServicesTree";
 import { useServicesTree } from "./tree";
 
+// Services' ensureBuilt calls javaBuildWorkspace before a launch; in the test
+// environment there is no Tauri backend, so the call rejects and the build
+// falls back to the build tool. Stub it to succeed so the launch proceeds.
+vi.mock("@/platform/ipc", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/platform/ipc")>();
+  return {
+    ...actual,
+    commands: { ...actual.commands, javaBuildWorkspace: vi.fn(async () => ({ status: "ok", data: "succeeded" })) },
+  };
+});
+
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
     getTotalSize: () => count * 18,

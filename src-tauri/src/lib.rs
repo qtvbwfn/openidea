@@ -533,8 +533,13 @@ pub(crate) fn dispatch_menu_action(app: &tauri::AppHandle, id: &str) {
 }
 
 fn run_headless_scheduler(identifier: &str) -> i32 {
-    logging::init(identifier);
-    let _ = ide_host::shell_env::inherit_login_shell_path(identifier);
+    // The scheduler resolves the fork's config-dir layout too: logs and the
+    // login-shell cache live under the resolved base, not the platform dirs.
+    paths::init(identifier);
+    let resolved = paths::current();
+    logging::init(paths::log_dir(&resolved.layout, identifier).as_deref());
+    let cache_root = paths::login_cache_root(&resolved.layout, &resolved.locations, identifier);
+    let _ = ide_host::shell_env::inherit_login_shell_path(&cache_root);
     let Ok(config_dir) = ide_host::data_dirs::config_dir(identifier) else { return 1 };
     let Ok(data_dir) = ide_host::data_dirs::data_dir(identifier) else { return 1 };
     let Ok(local_data_dir) = ide_host::data_dirs::startup_local_data_dir(identifier) else { return 1 };

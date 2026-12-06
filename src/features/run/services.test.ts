@@ -4,7 +4,10 @@ import { pickServices } from "./serviceImport";
 import type { RunConfig } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 
-const ipc = vi.hoisted(() => ({ runConfigs: vi.fn(), javaBuildWorkspace: vi.fn(async () => ({ status: "ok", data: "succeeded" })) }));
+const ipc = vi.hoisted(() => ({
+  runConfigs: vi.fn(),
+  javaBuildWorkspace: vi.fn(async () => ({ status: "ok", data: "succeeded" })),
+}));
 vi.mock("@/platform/ipc", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/platform/ipc")>()),
   isTauri: () => true,
@@ -954,6 +957,10 @@ describe("removing from Services takes effect at once", () => {
   beforeEach(() => {
     localStorage.clear();
     useProject.setState({ project: { root: "/remove-now" } as never });
+    // Start from an explicitly empty list so the default types (spring-boot,
+    // tomcat) don't reappear after removal: the test removes "npm" and expects
+    // no types left.
+    localStorage.setItem("openidea.services.runTypes:/remove-now", "[]");
     addType("npm");
   });
   afterEach(() => {

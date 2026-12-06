@@ -260,7 +260,7 @@ pub(crate) async fn resolve_launch(
             }
         }
         let compile_ms = started.elapsed().as_millis() - lsp_ms;
-        finish_launch(&mut info, &project.root, &module, &settings, &model, &tools_root);
+        finish_launch(&mut info, &project.root, &module, settings, &model, &tools_root);
         if cancel.is_cancelled() {
             return Err(IdeError::cancelled());
         }
