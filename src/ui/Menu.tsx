@@ -13,8 +13,8 @@ import {
 } from "react";
 import clsx from "clsx";
 import { create } from "zustand";
-import { getAction, isActionEnabled, executeActionFrom, actionToggled } from "@/platform/actions";
-import { useContextKeys } from "@/platform/context";
+import { getAction, isActionEnabled, isActionVisible, executeActionFrom, actionToggled } from "@/platform/actions";
+import { getContext, useContextKeys, type ContextKeys } from "@/platform/context";
 import { hasPrimaryModifier, shortcutLabel } from "@/platform/keymap";
 import { Icon, type IconName } from "./icons";
 import { Popup, type PopupAnchor } from "./Popup";
@@ -25,17 +25,23 @@ import { isSubmenuAim, type MenuPointer } from "./menuAim";
 
 export type MenuItem =
   | { kind: "separator" }
-  | { kind: "header"; label: string; asTitle?: boolean }
+  | { kind: "header"; label: string; asTitle?: boolean; verbatim?: boolean }
   | {
       kind: "action";
       action: string;
       arg?: unknown;
       label?: string;
+      /** The label is data (e.g. a shell path): shown as is, never looked up in the catalog. */
+      verbatim?: boolean;
       /** A check mark in this state instead of the action's own `toggled` (one row per argument). */
       checked?: boolean;
       /** Overrides the action's icon; `null` shows the row without one. */
       icon?: IconName | (string & {}) | null;
       disabled?: boolean;
+      /** Context keys the row is shown and enabled in, laid over the current ones. */
+      context?: Partial<ContextKeys>;
+      /** Runs before the action (e.g. selects the repository the row is for). */
+      before?: () => void | Promise<void>;
     }
   | {
       kind?: "item";
@@ -43,13 +49,16 @@ export type MenuItem =
       label: string;
       /** User text (e.g. a past query): shown as is, never looked up in the catalog. */
       verbatim?: boolean;
+      /** Keep the end of a long label visible when the menu has to truncate it. */
+      preserveLabelEnd?: boolean;
       icon?: IconName | (string & {});
       shortcut?: string;
       disabled?: boolean;
       checked?: boolean;
       current?: boolean;
       danger?: boolean;
-      run?: () => void;
+      /** `row`: the menu row that ran it, for a popup that opens next to it. */
+      run?: (row?: HTMLElement) => void;
       /** Run instead of `run` on ⌘-click (macOS) / Ctrl-click, e.g. "only this one" in a multi-choice filter. */
       runWithModifier?: () => void;
       /** Tooltip of the whole row (the label's own tooltip shows a truncated label). */
@@ -67,13 +76,14 @@ interface Resolved {
   kind: "item" | "separator" | "header" | "title";
   key: string;
   label: string;
+  preserveLabelEnd?: boolean;
   icon?: string;
   shortcut?: string;
   disabled?: boolean;
   checked?: boolean;
   current?: boolean;
   danger?: boolean;
-  run?: () => void;
+  run?: (row?: HTMLElement) => void;
   runWithModifier?: () => void;
   hint?: string;
   onActive?: () => void;
@@ -90,21 +100,33 @@ export function resolveMenuItems(items: MenuItem[]): Resolved[] {
       return;
     }
     if (item.kind === "header") {
-      out.push({ kind: item.asTitle ? "title" : "header", key: `h${i}`, label: tx(item.label) });
+      out.push({
+        kind: item.asTitle ? "title" : "header",
+        key: `h${i}`,
+        label: item.verbatim ? item.label : tx(item.label),
+      });
       return;
     }
     if (item.kind === "action") {
       const a = getAction(item.action);
-      if (!a) return;
+      const ctx = item.context && { ...getContext(), ...item.context };
+      if (!a || !isActionVisible(a, ctx, item.arg)) return;
       out.push({
         kind: "item",
         key: typeof item.arg === "string" ? `${item.action}|${item.arg}` : item.action,
-        label: tx(item.label) ?? a.title,
+        label: (item.verbatim ? item.label : tx(item.label)) ?? a.title,
         icon: item.icon === null ? undefined : (item.icon ?? a.icon),
         shortcut: shortcutLabel(item.action),
-        disabled: !!item.disabled || !isActionEnabled(a, undefined, item.arg),
+        disabled: !!item.disabled || !isActionEnabled(a, ctx, item.arg),
         checked: item.checked ?? actionToggled(a),
-        run: () => void executeActionFrom("menu", item.action, item.arg),
+        // A failed `before` (selecting a repository whose server is down) still runs the action.
+        run: item.before
+          ? () =>
+              void Promise.resolve()
+                .then(item.before)
+                .catch(() => undefined)
+                .then(() => executeActionFrom("menu", item.action, item.arg))
+          : () => void executeActionFrom("menu", item.action, item.arg),
       });
       return;
     }
@@ -116,6 +138,14 @@ export function resolveMenuItems(items: MenuItem[]): Resolved[] {
     });
   });
   while (out.length && out[out.length - 1]!.kind === "separator") out.pop();
+  // One action can appear several times with object args (Run with Coverage, Profile… all run
+  // `run.withExecutor`): suffix repeats so React keys stay unique.
+  const seen = new Map<string, number>();
+  for (const r of out) {
+    const n = seen.get(r.key) ?? 0;
+    seen.set(r.key, n + 1);
+    if (n) r.key = `${r.key}#${n}`;
+  }
   return out;
 }
 
@@ -162,7 +192,8 @@ export function MenuList({
   useContextKeys();
   const resolved = resolveMenuItems(items);
   const title = resolved.find((item) => item.kind === "title")?.label;
-  const hasSubmenus = resolved.some((item) => item.submenu);
+  // Shortcuts sit flush right; only when a submenu row also has one do the others leave room for its chevron.
+  const shortcutBesideArrow = resolved.some((item) => item.submenu && item.shortcut);
   // IDEA numeric mnemonics: the first nine selectable rows, in display order.
   const numbersOf: Array<number | undefined> = [];
   if (numbers) {
@@ -227,9 +258,10 @@ export function MenuList({
       setOpenSub(i);
       return;
     }
+    const row = itemRefs.current[i] ?? undefined;
     onDone();
     if (item!.runWithModifier && modifiers && hasPrimaryModifier(modifiers)) item!.runWithModifier();
-    else item!.run?.();
+    else item!.run?.(row);
   };
 
   const cancelHover = () => {
@@ -387,6 +419,8 @@ export function MenuList({
             </div>
           );
         const hasSub = !!r.submenu;
+        const characters = r.preserveLabelEnd ? Array.from(r.label) : [];
+        const split = characters.length > 24 ? characters.length - 12 : 0;
         return (
           <Fragment key={r.key}>
             <button
@@ -395,6 +429,7 @@ export function MenuList({
               }}
               type="button"
               role={r.checked !== undefined ? "menuitemcheckbox" : "menuitem"}
+              aria-label={split ? r.label : undefined}
               aria-checked={r.checked}
               aria-current={r.current || undefined}
               aria-disabled={r.disabled || undefined}
@@ -427,15 +462,22 @@ export function MenuList({
                   {r.checked ? <Icon name="check" size={13} /> : r.icon ? <Icon name={r.icon} size={14} /> : null}
                 </span>
               )}
-              <span className={styles.label} title={r.hint ? undefined : r.label}>
-                {r.label}
+              <span className={clsx(styles.label, split > 0 && styles.splitLabel)} title={r.hint ? undefined : r.label}>
+                {split ? (
+                  <>
+                    <span className={styles.labelStart}>{characters.slice(0, split).join("")}</span>
+                    <span className={styles.labelEnd}>{characters.slice(split).join("")}</span>
+                  </>
+                ) : (
+                  r.label
+                )}
               </span>
               {r.shortcut && (
                 <span className={styles.shortcut} title={r.shortcut}>
                   {r.shortcut}
                 </span>
               )}
-              {hasSubmenus && (
+              {(hasSub || (shortcutBesideArrow && r.shortcut)) && (
                 <span className={styles.subArrow} aria-hidden="true" data-menu-submenu-arrow={hasSub || undefined}>
                   {hasSub && <Icon name="chevron-right" size={14} />}
                 </span>
@@ -479,6 +521,7 @@ export interface MenuProps {
   title?: string;
   iconColumn?: boolean;
   placement?: Placement;
+  maxWidthOverAnchor?: number;
   "aria-label"?: string;
   /** Numeric mnemonics on the first nine rows; see `MenuList`. */
   numbers?: boolean;
@@ -492,6 +535,7 @@ export function Menu({
   items,
   title,
   placement = "bottom-start",
+  maxWidthOverAnchor,
   iconColumn,
   numbers,
   ...aria
@@ -505,7 +549,12 @@ export function Menu({
       placement={placement}
       role="presentation"
       autoFocus={false}
-      className={clsx(styles.popup, heading && styles.titledPopup)}
+      maxWidthOverAnchor={maxWidthOverAnchor}
+      className={clsx(
+        styles.popup,
+        heading && styles.titledPopup,
+        maxWidthOverAnchor !== undefined && styles.anchorWidthPopup,
+      )}
     >
       {heading && <div className={styles.menuHeading}>{heading}</div>}
       <MenuList
@@ -571,8 +620,12 @@ function textSelection(): Range[] | null {
   if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
   const node = sel.anchorNode;
   const el = node instanceof Element ? node : node?.parentElement;
-  if (!el || el.closest("input, textarea, [contenteditable]:not([contenteditable='false'])")) return null;
+  if (!el || isEditable(el)) return null;
   return Array.from({ length: sel.rangeCount }, (_, i) => sel.getRangeAt(i).cloneRange());
+}
+
+function isEditable(el: Element | null): boolean {
+  return !!el?.closest("input, textarea, [contenteditable]:not([contenteditable='false'])");
 }
 
 /**
@@ -583,6 +636,8 @@ function textSelection(): Range[] | null {
 function restoreSelection(ranges: readonly Range[]) {
   const sel = document.getSelection();
   if (!sel || !sel.isCollapsed) return;
+  // The chosen item moved focus into a field (Quote focuses the composer): its caret wins.
+  if (isEditable(document.activeElement)) return;
   if (!ranges.every((r) => r.startContainer.isConnected && r.endContainer.isConnected)) return;
   sel.removeAllRanges();
   for (const r of ranges) sel.addRange(r);

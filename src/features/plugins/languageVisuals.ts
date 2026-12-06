@@ -1,5 +1,13 @@
 /** Embedded highlighting and command gutter actions share the editor-provider refresh. */
-import { Prec, RangeSet, StateEffect, StateField, type Extension, type EditorState } from "@codemirror/state";
+import {
+  Prec,
+  RangeSet,
+  StateEffect,
+  StateField,
+  type Extension,
+  type EditorState,
+  type Text,
+} from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -19,6 +27,7 @@ import {
   type EditorDocContext,
 } from "@/editor/api";
 import { pluginVisuals } from "@/editor/lsp/pluginVisuals";
+import { CoalescedRefresh } from "@/editor/coalescedRefresh";
 import { findLanguageDescription, languageInfo, loadSupport } from "@/editor/core/cm/languages";
 import { call, commands, type GutterAction, type Injection } from "@/platform/ipc";
 import { gutterIconMarkup } from "@/ui/icons";
@@ -73,7 +82,7 @@ class ActionMarker extends GutterMarker {
       other.action.argument === this.action.argument
     );
   }
-  override toDOM() {
+  override toDOM(view: EditorView) {
     const el = document.createElement("button");
     el.type = "button";
     el.className = `${styles.marker} cm-plugin-gutter-action`;
@@ -83,6 +92,8 @@ class ActionMarker extends GutterMarker {
     el.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
+      // Edited since the plugin placed it: the action may no longer mean this line.
+      if (!actionsCurrent(view.state)) return;
       void call(
         commands.lspExecuteCommand(this.ctx.doc, {
           title: this.action.tooltip,
@@ -94,21 +105,38 @@ class ActionMarker extends GutterMarker {
     return el;
   }
 }
-const setActions = StateEffect.define<{ pos: number; marker: ActionMarker }[]>();
-const actions = StateField.define<{ pos: number; marker: ActionMarker }[]>({
-  create: () => [],
+type PlacedAction = { pos: number; marker: ActionMarker };
+const setActions = StateEffect.define<PlacedAction[]>();
+/**
+ * The plugins' actions and the text they were placed for. After an edit they stay where the
+ * edit moved them (no flicker while typing) but are inert until the providers answer for the
+ * new text: an action placed for older text may run the wrong target.
+ */
+const actions = StateField.define<{ placed: PlacedAction[]; text: Text | null }>({
+  create: () => ({ placed: [], text: null }),
   update(v, tr) {
-    for (const e of tr.effects) if (e.is(setActions)) return e.value;
+    for (const e of tr.effects) if (e.is(setActions)) return { placed: e.value, text: tr.state.doc };
     if (!tr.docChanged) return v;
-    return v.map((a) => ({ ...a, pos: mapLineStart(tr, a.pos) }));
+    return { ...v, placed: v.placed.map((a) => ({ ...a, pos: mapLineStart(tr, a.pos) })) };
   },
+  provide: (f) =>
+    EditorView.editorAttributes.compute([f, "doc"], (state): Record<string, string> =>
+      state.field(f).placed.length > 0 && !actionsCurrent(state) ? { class: "cm-plugin-actions-stale" } : {},
+    ),
+});
+/** Whether the actions were placed for the editor's current text. */
+function actionsCurrent(state: EditorState): boolean {
+  return state.field(actions, false)?.text === state.doc;
+}
+const staleTheme = EditorView.baseTheme({
+  "&.cm-plugin-actions-stale .cm-plugin-gutter-action": { opacity: "0.5", cursor: "default" },
 });
 /** In the shared icon area, beside the plugins' line markers. */
 const actionSource = iconAreaSource.of({
   order: 65,
   markers: (view) =>
     RangeSet.of(
-      view.state.field(actions).map((a) => a.marker.range(a.pos)),
+      view.state.field(actions).placed.map((a) => a.marker.range(a.pos)),
       true,
     ),
 });
@@ -118,34 +146,28 @@ export function pluginLanguageVisuals(ctx: EditorDocContext): Extension {
     highlights,
     actions,
     actionSource,
+    staleTheme,
     ViewPlugin.define(
       (view) =>
         new (class {
-          timer: ReturnType<typeof setTimeout> | undefined;
-          generation = 0;
           skipped = false;
           off: () => void;
           hover: HoverActionLayer;
+          refresh = new CoalescedRefresh((ticket) => void this.run(ticket), 300);
           constructor() {
             this.hover = hoverActionLayer(view, ctx);
-            const a = onNavigationProvidersChanged(() => this.schedule());
-            const b = onMarkerIconsChanged(() => this.schedule());
+            const a = onNavigationProvidersChanged(() => this.refresh.schedule());
+            const b = onMarkerIconsChanged(() => this.refresh.schedule());
             this.off = () => {
               a();
               b();
             };
-            this.schedule();
-          }
-          schedule() {
-            this.generation++;
-            clearTimeout(this.timer);
-            this.timer = setTimeout(() => void this.run(), 300);
+            this.refresh.schedule();
           }
           update(u: ViewUpdate) {
-            if (u.docChanged || (this.skipped && shownAgain(u))) this.schedule();
+            if (u.docChanged || (this.skipped && shownAgain(u))) this.refresh.schedule();
           }
-          async run() {
-            const generation = this.generation;
+          async run(ticket: number) {
             const text = view.state.doc;
             try {
               const result = await pluginVisuals(view, ctx);
@@ -164,9 +186,10 @@ export function pluginLanguageVisuals(ctx: EditorDocContext): Extension {
                     marker: new ActionMarker(plugin, { ...a, icon: await resolveMarkerIcon(plugin, a.icon) }, ctx),
                   })),
               );
-              if (generation !== this.generation || view.state.doc !== text) return;
+              if (!this.refresh.current(ticket) || view.state.doc !== text) return;
               this.skipped = !view.dom.isConnected;
               if (this.skipped) return;
+              this.refresh.show(ticket);
               view.dispatch({ effects: [setHighlight.of(deco), setActions.of(placed)] });
               this.hover.set(hover as PlacedHoverAction[]);
             } catch (error) {
@@ -174,8 +197,7 @@ export function pluginLanguageVisuals(ctx: EditorDocContext): Extension {
             }
           }
           destroy() {
-            this.generation++;
-            clearTimeout(this.timer);
+            this.refresh.close();
             this.off();
             this.hover.destroy();
           }

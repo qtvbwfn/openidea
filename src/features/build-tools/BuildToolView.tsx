@@ -29,9 +29,11 @@ import {
   mavenChildren,
   mavenGoalConfig,
   mavenRoots,
+  nextProfileChoice,
   nodeIcon,
   nodeLabel,
-  profileChecked,
+  pluginCoordinates,
+  profileState,
   withGradleOptions,
   gradleHasTestTask,
   type BuildNode,
@@ -299,17 +301,20 @@ function NodeRow({ node, state }: { node: BuildNode; state: TreeRowState }) {
   const mavenSkipTests = useBuild((s) => s.settings.maven.skipTests);
   const gradleSkipTests = useBuild((s) => s.settings.gradle.skipTests);
   if (node.kind === "profile") {
+    const state = profileState(node.profile, choices);
     return (
       <span className={styles.row} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
         <Checkbox
-          checked={profileChecked(node.profile, choices)}
-          onChange={(v) => setProfile(node.profile, v)}
-          label={node.profile.id}
-          className={styles.profile}
+          checked={state === "default" || state === "enabled"}
+          onChange={() => setProfile(node.profile, nextProfileChoice(node.profile, choices))}
+          label={<span>{node.profile.id}</span>}
+          className={clsx(styles.profile, state === "default" && styles.profileDefault)}
         />
       </span>
     );
   }
+  const plugin = node.kind === "plugin" ? node.plugin : null;
+  const coordinates = plugin && `(${pluginCoordinates(plugin)})`;
   const detail =
     node.kind === "profiles" && node.projectRoot
       ? node.projectRoot.split("/").pop()
@@ -317,18 +322,28 @@ function NodeRow({ node, state }: { node: BuildNode; state: TreeRowState }) {
         ? `(${node.dependency.scope}${node.dependency.optional ? ", optional" : ""})`
         : node.kind === "dependency" && node.dependency.optional
           ? "(optional)"
-          : node.kind === "task"
-            ? node.task.description
-            : null;
+          : null;
   const skipped =
     (mavenSkipTests && node.kind === "phase" && node.phase === "test") ||
     (gradleSkipTests && node.kind === "task" && node.task.name === "test");
+  const label = (
+    <span className={clsx(styles.label, state.selected && styles.selectedLabel, skipped && styles.skippedGoal)}>
+      {plugin?.prefix ?? nodeLabel(node)}
+    </span>
+  );
   return (
-    <span className={styles.row} title={node.kind === "task" ? (node.task.description ?? undefined) : undefined}>
+    <span className={styles.row}>
       <Icon name={nodeIcon(node)} size={16} className={styles.icon} />
-      <span className={clsx(styles.label, state.selected && styles.selectedLabel, skipped && styles.skippedGoal)}>
-        {nodeLabel(node)}
-      </span>
+      {coordinates ? (
+        <span className={styles.pluginText}>
+          {label}
+          <span className={styles.detail} title={coordinates}>
+            {coordinates}
+          </span>
+        </span>
+      ) : (
+        label
+      )}
       {detail && <span className={styles.detail}>{detail}</span>}
     </span>
   );
@@ -475,6 +490,7 @@ function BuildToolView({ tool }: { tool: BuildTool }) {
           roots={roots}
           getKey={(n) => n.key}
           getLabel={nodeLabel}
+          getTooltip={(n) => (n.kind === "task" ? (n.task.description ?? undefined) : undefined)}
           getChildren={getChildren}
           isExpandable={(n) => !!getChildren(n)?.length}
           expanded={expanded}
@@ -486,7 +502,7 @@ function BuildToolView({ tool }: { tool: BuildTool }) {
           renderNode={(n, state) => <NodeRow node={n} state={state} />}
           onActivate={(n) => {
             if (n.kind === "profile") {
-              setProfile(n.profile, !profileChecked(n.profile, useBuild.getState().settings.maven.profiles));
+              setProfile(n.profile, nextProfileChoice(n.profile, useBuild.getState().settings.maven.profiles));
               return;
             }
             if (isRunnable(n)) run([n], "run");

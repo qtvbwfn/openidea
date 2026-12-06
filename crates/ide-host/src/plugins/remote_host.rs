@@ -20,18 +20,18 @@
 
 use super::{Consent, HostWorkspace, PluginEvent, PluginHost, PluginSource, SecretStore};
 use crate::catalogue::TrustClass;
-use crate::rpc::Dispatcher;
+use crate::ops::blocking;
+use crate::rpc::{Dispatcher, PeerHandle};
 use base64::Engine as _;
 use ide_core::{IdeError, IdeResult};
 use ide_extension::{MANIFEST_FILE, ledger};
-use ide_jsonrpc::Peer;
 use ide_plugin::Limits;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The server command the desktop calls with its packages.
 pub const SYNC_PACKAGES: &str = "plugin_sync_packages";
@@ -159,6 +159,8 @@ pub fn forwarded(event: &PluginEvent) -> bool {
             | PluginEvent::SubscriptionsChanged
             | PluginEvent::WebsocketReady { .. }
             | PluginEvent::ViewChanged { .. }
+            | PluginEvent::ProjectViewRefresh { .. }
+            | PluginEvent::ProjectViewSelect { .. }
             | PluginEvent::ViewMessage { .. }
             | PluginEvent::OpenTerminal { .. }
             | PluginEvent::OpenLocation { .. }
@@ -169,6 +171,8 @@ pub fn forwarded(event: &PluginEvent) -> bool {
             | PluginEvent::PromptClosed { .. }
             | PluginEvent::PromptWaiting { .. }
             | PluginEvent::RevealView { .. }
+            | PluginEvent::ViewBadgeChanged { .. }
+            | PluginEvent::OpenSettings { .. }
             | PluginEvent::CommitRequested { .. }
             | PluginEvent::ClipboardRequested { .. }
             | PluginEvent::EndpointsChanged { .. }
@@ -246,13 +250,13 @@ pub struct RemotePlugins {
 
 /// Secrets from the desktop's keychain, asked for when used.
 struct ClientSecrets {
-    peer: Arc<OnceLock<Peer>>,
+    peer: Arc<dyn PeerHandle>,
     runtime: tokio::runtime::Handle,
 }
 
 impl SecretStore for ClientSecrets {
     fn get(&self, plugin: &str, name: &str) -> Option<String> {
-        let peer = self.peer.get()?.clone();
+        let peer = self.peer.current()?;
         let request = SecretRequest { plugin: plugin.to_owned(), name: name.to_owned() };
         let ask = async move {
             tokio::time::timeout(SECRET_TIMEOUT, peer.request::<_, Option<String>>(SECRET_REQUEST, request, None)).await
@@ -275,7 +279,7 @@ impl SecretStore for ClientSecrets {
     }
 
     fn set(&self, plugin: &str, name: &str, value: Option<&str>) -> Result<(), String> {
-        let peer = self.peer.get().ok_or("desktop disconnected")?.clone();
+        let peer = self.peer.current().ok_or("desktop disconnected")?;
         let request = SecretWrite { plugin: plugin.into(), name: name.into(), value: value.map(str::to_owned) };
         let ask = async {
             tokio::time::timeout(SECRET_TIMEOUT, peer.request::<_, Result<(), String>>(SECRET_WRITE, request, None))
@@ -293,11 +297,12 @@ impl SecretStore for ClientSecrets {
 impl RemotePlugins {
     /// Creates the host over `<data_dir>/remote-plugins`, loads what earlier
     /// sessions installed and starts event delivery and supervision.
-    pub fn start(data_dir: &Path, projects: &Arc<crate::Host>, peer: Arc<OnceLock<Peer>>) -> IdeResult<Arc<Self>> {
+    pub fn start<P: PeerHandle>(data_dir: &Path, projects: &Arc<crate::Host>, peer: Arc<P>) -> IdeResult<Arc<Self>> {
+        let peer: Arc<dyn PeerHandle> = peer;
         let sink_peer = peer.clone();
         let sink = move |client: Option<&str>, event: PluginEvent| {
             if forwarded(&event)
-                && let Some(p) = sink_peer.get()
+                && let Some(p) = sink_peer.current()
             {
                 let _ = p.notify(EVENT_NOTIFICATION, PluginEventMessage { window: client.map(str::to_owned), event });
             }
@@ -317,7 +322,7 @@ impl RemotePlugins {
         ide_run::set_external_detection(Some(host.run_detection()));
         host.load_all();
         host.startup_finished();
-        spawn_supervision(Arc::downgrade(&host))?;
+        spawn_supervision(&host)?;
         Ok(Arc::new(Self { host, incoming: data_dir.join(INCOMING_DIR), sync: Mutex::new(()) }))
     }
 
@@ -451,17 +456,17 @@ impl RemotePlugins {
     }
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> IdeResult<T> + Send + 'static) -> IdeResult<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| IdeError::internal(e.to_string()))?
-}
-
-fn spawn_supervision(host: Weak<PluginHost>) -> IdeResult<()> {
+fn spawn_supervision(host: &Arc<PluginHost>) -> IdeResult<()> {
+    let wake = host.event_wake();
+    let host = Arc::downgrade(host);
     std::thread::Builder::new().name("remote-plugins".into()).spawn(move || {
-        for n in 1u32.. {
-            std::thread::sleep(EVENT_FLUSH);
+        let mut tick_due = Instant::now() + EVENT_FLUSH * TICKS_PER_SUPERVISION;
+        loop {
+            wake.wait(EVENT_FLUSH);
             let Some(host) = host.upgrade() else { return };
             host.flush_events();
-            if n % TICKS_PER_SUPERVISION == 0 {
+            if Instant::now() >= tick_due {
+                tick_due = Instant::now() + EVENT_FLUSH * TICKS_PER_SUPERVISION;
                 host.tick();
             }
         }
@@ -486,7 +491,7 @@ fn safe_relative(path: &str) -> IdeResult<PathBuf> {
 }
 
 struct ClientLoopbacks {
-    peer: Arc<OnceLock<Peer>>,
+    peer: Arc<dyn PeerHandle>,
     runtime: tokio::runtime::Handle,
 }
 impl ClientLoopbacks {
@@ -496,7 +501,7 @@ impl ClientLoopbacks {
         operation: AuthOperation,
         cancel: Option<ide_core::CancellationToken>,
     ) -> Result<serde_json::Value, ide_plugin::HostError> {
-        let peer = self.peer.get().ok_or(ide_plugin::HostError::Cancelled)?.clone();
+        let peer = self.peer.current().ok_or(ide_plugin::HostError::Cancelled)?;
         let timeout = match &operation {
             AuthOperation::Wait { timeout_ms, .. } => Duration::from_millis(u64::from(*timeout_ms)) + SECRET_TIMEOUT,
             _ => SECRET_TIMEOUT,

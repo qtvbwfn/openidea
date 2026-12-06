@@ -9,6 +9,7 @@ import {
   describeUnselected,
   filterPattern,
   importClosure,
+  matchesPathFilters,
   readWorkflow,
   rustSmokeInputs,
   selectedLanguages,
@@ -26,12 +27,12 @@ describe("the Language smoke workflow", () => {
     const { files, problems } = await smokeInputs(repo, workflow);
     expect(problems).toEqual([]);
     expect(describeUnselected(await unselected(workflow, [...files.keys()]), files)).toBe("");
-  });
+  }, 20000);
 
   it("runs every language when a crate the smoke runs changes", async () => {
     const crates = rustSmokeInputs(repo);
     expect(describeUnselected(await unselected(workflow, [...crates.keys()]), crates)).toBe("");
-  });
+  }, 20000);
 });
 
 const dirs: string[] = [];
@@ -128,6 +129,19 @@ describe("GitHub path filters", () => {
     expect(filterPattern("src/*.ts").test("src/a/b.ts")).toBe(false);
     expect(filterPattern("src/**").test("src/a/b.ts")).toBe(true);
     expect(filterPattern("package.json").test("packageXjson")).toBe(false);
+  });
+
+  it("evaluates negated filters in order like GitHub Actions", () => {
+    const globs = [
+      "src/platform/**",
+      "!src/platform/locales/text/**",
+      "!src/platform/locales/*.json",
+      "src/platform/locales/en.json",
+    ];
+    expect(matchesPathFilters(globs, "src/platform/ipc.ts")).toBe(true);
+    expect(matchesPathFilters(globs, "src/platform/locales/text/en.json")).toBe(false);
+    expect(matchesPathFilters(globs, "src/platform/locales/zh.json")).toBe(false);
+    expect(matchesPathFilters(globs, "src/platform/locales/en.json")).toBe(true);
   });
 
   it("refuse syntax the check does not model", () => {

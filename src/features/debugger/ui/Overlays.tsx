@@ -10,6 +10,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
   type MutableRefObject,
+  type ReactNode,
 } from "react";
 import { basename, relativePath, useProject } from "@/platform/project";
 import { executeAction, getAction } from "@/platform/actions";
@@ -80,6 +81,7 @@ import { StreamAbortDialog } from "../streams/StreamAbortDialog";
 import { closeBreakpointPopover, useOverlays } from "./popoverStore";
 import { TableViewDialog } from "./TableViewDialog";
 import { VariablesView, type VarRoot } from "./VariablesView";
+import { breakpointCompletionSource } from "../conditionCompletion";
 import { useExpressionCompletion } from "./ExpressionCompletion";
 import { pushHistory, readHistory } from "./expressionHistory";
 import styles from "./Overlays.module.css";
@@ -137,6 +139,62 @@ function BreakpointPopover() {
   return <BreakpointEditor key={popover.id} path={popover.path} bp={bp} at={popover} focusLog={popover.focusLog} />;
 }
 
+function BreakpointPropertiesPopup({
+  at,
+  title,
+  onClose,
+  onRemove,
+  children,
+}: {
+  at: { x: number; y: number };
+  title: ReactNode;
+  onClose: () => void;
+  onRemove: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Popup
+      open
+      onClose={onClose}
+      anchor={at}
+      placement="bottom-start"
+      trapFocus
+      aria-label="Breakpoint properties"
+      className={styles.bpPopover}
+    >
+      <div className={styles.bpPopoverTitle}>{title}</div>
+      <div className={styles.bpPopoverFields}>{children}</div>
+      <div className={styles.bpFooter}>
+        <button
+          type="button"
+          className={styles.bpMore}
+          onClick={() => {
+            onClose();
+            void executeAction("debug.viewBreakpoints");
+          }}
+        >
+          <T>More</T> <Kbd action="debug.viewBreakpoints" />
+        </button>
+        <div className={styles.bpFooterButtons}>
+          <Button
+            size="small"
+            variant="ghost"
+            onClick={() => {
+              onRemove();
+              closeBreakpointPopover();
+            }}
+          >
+            <T>Remove</T>
+          </Button>
+          <Button size="small" variant="primary" onClick={onClose}>
+            <T>Done</T>
+          </Button>
+        </div>
+      </div>
+    </Popup>
+  );
+}
+
 function BreakpointEditor({
   path,
   bp,
@@ -155,49 +213,25 @@ function BreakpointEditor({
   };
 
   return (
-    <Popup open onClose={close} anchor={at} placement="bottom-start" trapFocus aria-label="Breakpoint properties">
-      <div className={styles.bpEditor}>
-        <div className={styles.bpTitle}>
+    <BreakpointPropertiesPopup
+      at={at}
+      onClose={close}
+      onRemove={() => removeBreakpoint(path, bp.id)}
+      title={
+        <>
           <span className={styles.bpDot} data-look={bp.enabled ? "on" : "off"} aria-hidden />
-          <span className={styles.bpFile}>
-            {basename(path)}:{bp.line + 1}
-          </span>
-        </div>
-        <BreakpointFields
-          path={path}
-          bp={bp}
-          focus={focusLog ? "log" : "condition"}
-          onEnter={close}
-          commitRef={commitText}
-        />
-        <div className={styles.bpFooter}>
-          <button
-            type="button"
-            className={styles.link}
-            onClick={() => {
-              close();
-              void executeAction("debug.viewBreakpoints");
-            }}
-          >
-            <T>More</T> <Kbd action="debug.viewBreakpoints" />
-          </button>
-          <div className={styles.spacer} />
-          <Button
-            size="small"
-            variant="ghost"
-            onClick={() => {
-              removeBreakpoint(path, bp.id);
-              closeBreakpointPopover();
-            }}
-          >
-            <T>Remove</T>
-          </Button>
-          <Button size="small" variant="primary" onClick={close}>
-            <T>Done</T>
-          </Button>
-        </div>
-      </div>
-    </Popup>
+          <BreakpointLocation path={path} line={bp.line} />
+        </>
+      }
+    >
+      <BreakpointFields
+        path={path}
+        bp={bp}
+        focus={focusLog ? "log" : "condition"}
+        onEnter={close}
+        commitRef={commitText}
+      />
+    </BreakpointPropertiesPopup>
   );
 }
 
@@ -255,6 +289,15 @@ function BreakpointFields({
       commitRef.current = null;
     };
   });
+  const conditionField = useRef<HTMLInputElement>(null);
+  const logField = useRef<HTMLInputElement>(null);
+  const source = useMemo(() => breakpointCompletionSource(path, bp.line), [path, bp.line]);
+  const conditionCompletion = useExpressionCompletion(conditionField, condition, setCondition, null, source);
+  const logCompletion = useExpressionCompletion(logField, logMessage, setLogMessage, null, (before) => {
+    // Only inside a `{expression}` of the message.
+    const open = before.lastIndexOf("{");
+    return open < 0 || before.lastIndexOf("}") > open ? Promise.resolve([]) : source(before.slice(open + 1));
+  });
   const onKey = (e: KeyboardEvent) => {
     if (onEnter && e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -278,16 +321,24 @@ function BreakpointFields({
           <T>Condition</T>
         </span>
         <Input
+          ref={conditionField}
           mono
           value={condition}
-          onChange={(e) => setCondition(e.target.value)}
-          onBlur={commitText}
-          onKeyDown={onKey}
-          list={conditionHistory.length ? historyId : undefined}
+          onChange={(e) => {
+            setCondition(e.target.value);
+            conditionCompletion.onInput();
+          }}
+          onBlur={() => {
+            conditionCompletion.close();
+            commitText();
+          }}
+          onKeyDown={(e) => conditionCompletion.onKeyDown(e) || onKey(e)}
+          list={conditionHistory.length && !conditionCompletion.popup ? historyId : undefined}
           placeholder="e.g. order.total > 100"
           data-autofocus={focus === "condition" ? "" : undefined}
           aria-label="Condition"
         />
+        {conditionCompletion.popup}
         {conditionHistory.length > 0 && (
           <datalist id={historyId}>
             {conditionHistory.map((h) => (
@@ -330,16 +381,24 @@ function BreakpointFields({
         />
         {logEval && (
           <Input
+            ref={logField}
             mono
             value={logMessage}
-            onChange={(e) => setLogMessage(e.target.value)}
-            onBlur={commitText}
-            onKeyDown={onKey}
+            onChange={(e) => {
+              setLogMessage(e.target.value);
+              logCompletion.onInput();
+            }}
+            onBlur={() => {
+              logCompletion.close();
+              commitText();
+            }}
+            onKeyDown={(e) => logCompletion.onKeyDown(e) || onKey(e)}
             placeholder="Value: {expression}"
             data-autofocus={focus === "log" ? "" : undefined}
             aria-label="Evaluate and log"
           />
         )}
+        {logCompletion.popup}
         {showRemoveOnceHit && (
           <Checkbox
             checked={!!bp.temporary}
@@ -365,66 +424,46 @@ function SpecialEditor({ bp, at }: { bp: SpecialBreakpoint; at: { x: number; y: 
     closeBreakpointPopover();
   };
   return (
-    <Popup open onClose={close} anchor={at} placement="bottom-start" trapFocus aria-label="Breakpoint properties">
-      <div className={styles.bpEditor}>
-        <div className={styles.bpTitle}>
+    <BreakpointPropertiesPopup
+      at={at}
+      onClose={close}
+      onRemove={() => removeSpecial(bp.id)}
+      title={
+        <>
           <Icon name={bp.kind === "method" ? "breakpoint-method" : "breakpoint-field"} size={14} />
-          <span className={styles.bpFile}>{specialTitle(bp)}</span>
-        </div>
-        <Checkbox checked={bp.enabled} onChange={(enabled) => updateSpecial(bp.id, { enabled })} label="Enabled" />
-        <label className={styles.field}>
-          <span className={styles.label}>
-            <T>Condition</T>
+          <span className={styles.bpFile} title={specialTitle(bp)}>
+            {specialTitle(bp)}
           </span>
-          <Input
-            mono
-            value={condition}
-            onChange={(e) => setCondition(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && close()}
-            data-autofocus=""
-            aria-label="Condition"
-          />
-        </label>
-        <label className={styles.field}>
-          <span className={styles.label}>
-            <T>Hit count</T>
-          </span>
-          <Input
-            mono
-            value={hitCondition}
-            onChange={(e) => setHitCondition(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && close()}
-            aria-label="Hit count condition"
-          />
-        </label>
-        <div className={styles.bpFooter}>
-          <button
-            type="button"
-            className={styles.link}
-            onClick={() => {
-              close();
-              void executeAction("debug.viewBreakpoints");
-            }}
-          >
-            <T>More</T> <Kbd action="debug.viewBreakpoints" />
-          </button>
-          <div className={styles.spacer} />
-          <Button
-            size="small"
-            variant="ghost"
-            onClick={() => {
-              removeSpecial(bp.id);
-              closeBreakpointPopover();
-            }}
-          >
-            <T>Remove</T>
-          </Button>
-          <Button size="small" variant="primary" onClick={close}>
-            <T>Done</T>
-          </Button>
-        </div>
-      </div>
-    </Popup>
+        </>
+      }
+    >
+      <Checkbox checked={bp.enabled} onChange={(enabled) => updateSpecial(bp.id, { enabled })} label="Enabled" />
+      <label className={styles.field}>
+        <span className={styles.label}>
+          <T>Condition</T>
+        </span>
+        <Input
+          mono
+          value={condition}
+          onChange={(e) => setCondition(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && close()}
+          data-autofocus=""
+          aria-label="Condition"
+        />
+      </label>
+      <label className={styles.field}>
+        <span className={styles.label}>
+          <T>Hit count</T>
+        </span>
+        <Input
+          mono
+          value={hitCondition}
+          onChange={(e) => setHitCondition(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && close()}
+          aria-label="Hit count condition"
+        />
+      </label>
+    </BreakpointPropertiesPopup>
   );
 }
 
@@ -784,7 +823,7 @@ function BreakpointDetail({
           <T>Remove</T>
         </Button>
       </div>
-      {st && <div className={styles.statusLine}>{st.verified ? tx("Verified") : (st.message ?? "Not verified")}</div>}
+      {st && <div className={styles.statusLine}>{st.verified ? tx("Verified") : tx(st.message ?? "Not verified")}</div>}
       <BreakpointFields path={path} bp={bp} commitRef={commitRef} showRemoveOnceHit />
     </div>
   );
@@ -834,7 +873,7 @@ function SpecialDetail({
           <T>Remove</T>
         </Button>
       </div>
-      {st && <div className={styles.statusLine}>{st.verified ? tx("Verified") : (st.message ?? "Not verified")}</div>}
+      {st && <div className={styles.statusLine}>{st.verified ? tx("Verified") : tx(st.message ?? "Not verified")}</div>}
       <Checkbox checked={bp.enabled} onChange={(enabled) => updateSpecial(bp.id, { enabled })} label="Enabled" />
       {bp.kind === "method" ? (
         <label className={styles.field}>
