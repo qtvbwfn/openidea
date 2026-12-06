@@ -1,5 +1,6 @@
 /** Branch protection and the Branches popup model. */
 import type { Branch } from "@/bindings";
+import { getAction, isActionVisible } from "@/platform/actions";
 import { tx } from "@/platform/i18n";
 import { workflowSettings } from "@/platform/workflowSettings";
 import { wordMatch } from "@/ui/match";
@@ -26,6 +27,8 @@ export interface PopupAction {
   id: string;
   label: string;
   icon?: string;
+  verbatim?: boolean;
+  disabled?: boolean;
   /** Action argument passed to `executeAction`. */
   arg?: unknown;
   /** A separator goes between actions of different groups (Update / Commit / Push | New Branch / Checkout…). */
@@ -33,6 +36,8 @@ export interface PopupAction {
   /** A toggle: shown with a check mark when on. */
   checked?: boolean;
 }
+
+export const popupActionLabel = (action: PopupAction): string => (action.verbatim ? action.label : tx(action.label));
 
 export type BranchGroup = "recent" | "local" | "remote";
 
@@ -175,7 +180,10 @@ export function actionRows(
   const rows: ActionRow[] = [];
   let last: string | undefined;
   for (const a of actions) {
-    const m = match(tx(a.label));
+    // An action the root's version control system does not have (Push for Subversion).
+    const registered = getAction(a.id);
+    if (registered && !isActionVisible(registered, undefined, a.arg)) continue;
+    const m = match(popupActionLabel(a));
     if (m === false) continue;
     if (separators && rows.length && a.group !== last)
       rows.push({ type: "section", key: `separator:action:${a.id}`, label: "" });
@@ -285,7 +293,7 @@ const GROUP_RANK: Record<BranchGroup, number> = { recent: 1, local: 2, remote: 3
 export function preferredBranchRow(rows: readonly BranchRow[], query: string): number {
   return preferredMatch(rows, query, (r) =>
     r.type === "action"
-      ? { rank: 0, name: tx(r.action.label) }
+      ? { rank: 0, name: popupActionLabel(r.action) }
       : r.type === "branch"
         ? { rank: GROUP_RANK[r.group], name: r.branch.name }
         : r.type === "tag"
@@ -399,6 +407,11 @@ export function isFavoriteBranch(b: Pick<Branch, "name" | "remote">, stored: rea
   return DEFAULT_FAVORITES.includes(b.remote ? shortRemoteName(b.name) : b.name);
 }
 
+/** Names of `branches` that are a favorite in any of the repositories with the favorites `lists`, like IDEA's branches pane. */
+export function favoritesInAny(branches: readonly Branch[], lists: readonly (readonly string[] | null)[]): string[] {
+  return branches.filter((b) => lists.some((list) => isFavoriteBranch(b, list))).map((b) => b.name);
+}
+
 export interface BranchTreeNode {
   key: string;
   label: string;
@@ -415,6 +428,69 @@ export interface BranchTreeNode {
 }
 
 /**
+ * The Log's Branches pane for a Subversion root: its lines of development as they are in the
+ * repository, `trunk` first, then the `branches` and `tags` folders. There is no HEAD, no
+ * Local or Remote group: a working copy is on one line, which the pane marks current.
+ */
+export function buildLineTree(lines: readonly Branch[], favorites: readonly string[] | null): BranchTreeNode[] {
+  const leaf = (b: Branch, label: string): BranchTreeNode => ({
+    key: `b:${b.name}`,
+    label,
+    kind: "branch",
+    ref: b.name,
+    branch: b,
+    favorite: isFavoriteBranch(b, favorites),
+  });
+  const folder = (name: string): BranchTreeNode[] => {
+    const inside = lines
+      .filter((b) => b.name.startsWith(`${name}/`))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    if (!inside.length) return [];
+    const children = inside.map((b) => leaf(b, b.name.slice(name.length + 1)));
+    return [{ key: `f:${name}`, label: name, kind: "folder", ref: null, children }];
+  };
+  const top = lines.filter((b) => !b.name.startsWith("branches/") && !b.name.startsWith("tags/"));
+  return [...top.map((b) => leaf(b, b.name)), ...folder("branches"), ...folder("tags")];
+}
+
+// git's rules for a short ref name, in the order `git rev-parse` tries them after a full ref name
+// (its `%s` rule, which also reads files such as HEAD).
+const REF_RULES: readonly [string, string][] = [
+  ["refs/", ""],
+  ["refs/tags/", ""],
+  ["refs/heads/", ""],
+  ["refs/remotes/", ""],
+  ["refs/remotes/", "/HEAD"],
+];
+
+/** The full ref the short name `name` resolves to among `refs` (full names), as `git rev-parse` does. */
+export function resolveRefName(name: string, refs: { has(name: string): boolean }): string | undefined {
+  if (name.startsWith("refs/") && refs.has(name)) return name;
+  for (const [prefix, suffix] of REF_RULES) if (refs.has(prefix + name + suffix)) return prefix + name + suffix;
+  return undefined;
+}
+
+/**
+ * git's shortest name for the full ref `full` that no other ref of `refs` takes
+ * (`git rev-parse --abbrev-ref=strict`): `main`, or `tags/release` beside a branch `release`.
+ */
+export function shortRefName(full: string, refs: { has(name: string): boolean }): string {
+  for (let i = REF_RULES.length - 1; i >= 0; i--) {
+    const [prefix, suffix] = REF_RULES[i]!;
+    if (!full.startsWith(prefix) || !full.endsWith(suffix) || full.length <= prefix.length + suffix.length) continue;
+    const short = full.slice(prefix.length, full.length - suffix.length);
+    // A short name that is itself a full ref (a tag `refs/heads/x`) resolves to that ref first.
+    if (!refs.has(short) && REF_RULES.every(([p, s], j) => j === i || !refs.has(p + short + s))) return short;
+  }
+  return full;
+}
+
+/** A Subversion line that is a tag (`tags/…`): shown with the tag icon. */
+export function isTagLine(name: string | null | undefined): boolean {
+  return !!name?.startsWith("tags/");
+}
+
+/**
  * Git Log Branches pane: HEAD, Local, Remote › <remote> and Tags. Names with `/` are
  * grouped into folders (`feat/x` → feat › x); at each level the current branch and
  * favorites come first, then folders, then the other branches. Tags: newest version first.
@@ -424,6 +500,8 @@ export function buildBranchTree(
   favorites: readonly string[] | null,
   tags: readonly string[] = [],
 ): BranchTreeNode[] {
+  const local = branches.filter((b) => !b.remote);
+  const localNames = new Set(local.map((b) => b.name));
   const level = (list: { b: Branch; rest: string }[], keyPrefix: string): BranchTreeNode[] => {
     const folders = new Map<string, { b: Branch; rest: string }[]>();
     const leaves: BranchTreeNode[] = [];
@@ -433,8 +511,10 @@ export function buildBranchTree(
         const seg = item.rest.slice(0, i);
         folders.set(seg, [...(folders.get(seg) ?? []), { b: item.b, rest: item.rest.slice(i + 1) }]);
       } else {
+        // Short-name filters keep addressing the local row when the two refs share a name.
+        const prefix = item.b.remote && localNames.has(item.b.name) ? "b-remote" : "b";
         leaves.push({
-          key: `b:${item.b.name}`,
+          key: `${prefix}:${item.b.name}`,
           label: item.rest,
           kind: "branch",
           ref: item.b.name,
@@ -455,7 +535,6 @@ export function buildBranchTree(
     const top = leaves.filter((n) => rank(n) < 2).sort((a, b) => rank(a) - rank(b) || byName(a, b));
     return [...top, ...folderNodes, ...leaves.filter((n) => rank(n) === 2).sort(byName)];
   };
-  const local = branches.filter((b) => !b.remote);
   const byRemote = new Map<string, Branch[]>();
   for (const b of branches) {
     if (!b.remote || b.name.endsWith("/HEAD")) continue;
@@ -508,7 +587,7 @@ export function buildBranchTree(
 /** Local / remote / tag groups contain a subtree for each registered repository. */
 export function buildRepositoryBranchTree(
   repositories: readonly { root: string; name: string; branches: Branch[]; tags: string[] }[],
-  favorites: readonly string[] | null,
+  favoritesOf: (root: string) => readonly string[] | null,
 ): BranchTreeNode[] {
   const scope = (nodes: BranchTreeNode[], repo: string): BranchTreeNode[] =>
     nodes.map((n) => ({
@@ -517,7 +596,7 @@ export function buildRepositoryBranchTree(
       key: `${repo}:${n.key}`,
       children: n.children && scope(n.children, repo),
     }));
-  const trees = repositories.map((r) => ({ ...r, nodes: buildBranchTree(r.branches, favorites, r.tags) }));
+  const trees = repositories.map((r) => ({ ...r, nodes: buildBranchTree(r.branches, favoritesOf(r.root), r.tags) }));
   const groups = [
     { key: "g:local", label: "Local" },
     { key: "g:remote", label: "Remote" },
@@ -530,16 +609,48 @@ export function buildRepositoryBranchTree(
       label,
       kind: "group",
       ref: null,
-      children: trees.map((r) => ({
-        key: `${key}:${r.root}`,
-        label: r.name,
-        kind: "repository",
-        ref: null,
-        repo: r.root,
-        children: scope(r.nodes.find((n) => n.key === key)?.children ?? [], r.root),
-      })),
+      children: byDirectory(
+        trees.map((r) => ({
+          path: r.name.split("/"),
+          node: {
+            key: `${key}:${r.root}`,
+            label: r.name,
+            kind: "repository",
+            ref: null,
+            repo: r.root,
+            children: scope(r.nodes.find((n) => n.key === key)?.children ?? [], r.root),
+          },
+        })),
+        `${key}:dir:`,
+      ),
     })),
   ];
+}
+
+/**
+ * Repositories under the directories their names share. A directory holding one repository
+ * or one directory joins its name to the child's, so repositories without shared directories
+ * keep their full name on one row.
+ */
+function byDirectory(entries: readonly { path: string[]; node: BranchTreeNode }[], key: string): BranchTreeNode[] {
+  const rows = new Map<string, { path: string[]; node: BranchTreeNode }[]>();
+  entries.forEach((e, i) => {
+    const row = e.path.length > 1 ? `d:${e.path[0]}` : `r:${i}`;
+    rows.set(row, [...(rows.get(row) ?? []), e]);
+  });
+  return [...rows].map(([row, inside]): BranchTreeNode => {
+    const dir = inside[0]!.path[0]!;
+    if (row.startsWith("r:")) return { ...inside[0]!.node, label: dir };
+    const dirKey = `${key}${dir}`;
+    const children = byDirectory(
+      inside.map((e) => ({ ...e, path: e.path.slice(1) })),
+      `${dirKey}/`,
+    );
+    const only = children.length === 1 ? children[0]! : null;
+    return only
+      ? { ...only, label: `${dir}/${only.label}` }
+      : { key: dirKey, label: dir, kind: "folder", ref: null, children };
+  });
 }
 
 /**
@@ -579,6 +690,24 @@ export function buildMergedBranchTree(
       };
     });
   return withRepos(buildBranchTree(branches, favorites, [...tagRoots.keys()]));
+}
+
+/**
+ * Tooltip of a merged-tree ref in several repositories: one line per repository, sorted by
+ * name; a local branch also shows the branch it tracks there.
+ */
+export function mergedRefTooltip(n: BranchTreeNode, nameOf: (root: string) => string): string | undefined {
+  if (!n.repos || n.repos.length < 2) return undefined;
+  const local = n.branch && !n.branch.remote;
+  return n.repos
+    .map((root) => {
+      const name = nameOf(root);
+      if (!local) return name;
+      const upstream = n.branchesByRoot?.get(root)?.upstream;
+      return `${name}: ${n.ref} ${upstream ? `→ ${upstream}` : tx("(no tracking branch)")}`;
+    })
+    .sort((a, b) => a.localeCompare(b))
+    .join("\n");
 }
 
 /** Keys of the nodes on the way to branch `name` (to reveal it). */

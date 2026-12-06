@@ -138,6 +138,7 @@ struct FlatSymbol {
     bases_len: u32,
     kind: SymbolKind,
     range: Range,
+    definition: bool,
 }
 
 /// A columnar copy of the index for fast start-up: a handful of contiguous
@@ -374,6 +375,7 @@ impl Snapshot {
                     kind: s.kind,
                     container: container.map(str::to_owned),
                     range: s.range,
+                    definition: s.definition,
                     bases: bases.split('\0').filter(|b| !b.is_empty()).map(str::to_owned).collect(),
                 }
             })
@@ -449,6 +451,10 @@ impl Store {
             recent_file: cache_dir.join("recent.snapshot"),
             stamp,
         })
+    }
+
+    pub(crate) fn snapshot_exists(&self) -> bool {
+        self.snapshot.is_file()
     }
 
     fn open_db(&self) -> Result<Database> {
@@ -579,6 +585,7 @@ impl Store {
                     bases_len: fit(s.bases.len())?,
                     kind: s.kind,
                     range: s.range,
+                    definition: s.definition,
                 });
             }
             // Fork columns: occurrences (names interned in the same arena) and facts,
@@ -805,6 +812,7 @@ mod tests {
                 kind: SymbolKind::Class,
                 container: Some("Order".into()),
                 range: Range::default(),
+                definition: true,
                 bases: vec!["Base".into()],
             }],
             // Fork columns: the find-usages occurrences and module facts must
@@ -848,6 +856,7 @@ mod tests {
         assert_eq!(symbols.len(), 1);
         assert_eq!(symbols[0].name, "OrderController");
         assert_eq!(symbols[0].container.as_deref(), Some("Order"));
+        assert!(symbols[0].definition, "the definition flag survives the snapshot");
         assert_eq!(symbols[0].bases, vec!["Base".to_string()], "bases survive the snapshot");
         assert_eq!(entry.occurrences.len(), 2);
         assert!(entry.occurrences.iter().any(|(n, _, q, css)| n.as_ref() == "card" && *q && *css));

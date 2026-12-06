@@ -1,16 +1,18 @@
-import type { AgentChange, AgentCommit, AgentEntry, AgentLimit, AgentTask } from "@/bindings";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { AgentChange, AgentCommit, AgentTask, Branch } from "@/bindings";
 import { executeAction } from "@/platform/actions";
+import { call, commands } from "@/platform/ipc";
 import { useTx } from "@/platform/i18n";
 import { basename, useProject } from "@/platform/project";
+import clsx from "clsx";
 import { Icon, IconButton, showContextMenu, T } from "@/ui";
+import { notifications } from "@/workbench/contributions";
+import { AgentBranchPicker } from "../AgentBranchPicker";
 import styles from "../Session.module.css";
-import { costLabel, limitLabel, turnTokensLabel, workTime } from "../composerModel";
-import { ContextMeter } from "./ContextMeter";
-import { formatDuration, formatSentAt } from "../conversation";
-import { branchLabel, hasTaskTerminal, isBusy, providerIcon, statusLabel } from "../model";
-import { useAgents } from "../store";
+import { formatSentAt } from "../conversation";
+import { branchLabel, hasTaskTerminal, isBusy, statusLabel } from "../model";
+import { agentIcon, useAgents } from "../store";
 import { taskMenu } from "../taskActions";
-import { providerName, useNow } from "./shared";
 
 /** The task's terminal, at the end of its status line. */
 function StatusActions({ task }: { task: AgentTask }) {
@@ -26,35 +28,69 @@ function StatusActions({ task }: { task: AgentTask }) {
   );
 }
 
-/** The task's agent, model, checkout and state, just above the composer. */
+/**
+ * The task's agent, model, checkout and state, just above the composer. In a narrow session it fits
+ * the width as the agent panels of Zed and Cursor do: the provider shows its icon alone and the
+ * changes their count, then what the IDE shows elsewhere (the project's branch, the task's state)
+ * gives way, keeping the changes and the meters; tooltips keep the full text.
+ */
 export function SessionStatus({
   task,
-  entries,
   head,
   changes,
   commits,
-  changesOpen,
   effortAnnouncement,
-  onToggleChanges,
+  onOpenChanges,
 }: {
   task: AgentTask;
-  entries: AgentEntry[] | null;
   head: string | null;
   changes: AgentChange[] | null;
   commits: readonly AgentCommit[];
-  changesOpen: boolean;
   effortAnnouncement: string | null;
-  onToggleChanges: () => void;
+  onOpenChanges: () => void;
 }) {
   const tx = useTx();
+  const icon = useAgents((s) => agentIcon(task.provider, s.providers));
+  const agentName = useAgents((s) => s.providers.find((p) => p.id === task.provider)?.name ?? task.provider);
   const project = useProject((s) => s.project);
   const projectRoot = task.projectRoot ?? project?.root ?? null;
   const projectName = project?.workspace && projectRoot ? basename(projectRoot) : project?.name;
   const local = task.isolation !== "worktree";
-  const branch = local ? head : branchLabel(task.branch) || null;
+  const busy = isBusy(task.status);
+  const rawBranch = local ? head : branchLabel(task.branch) || null;
+  const [checkedOut, setCheckedOut] = useState<{ taskId: string; raw: string | null; branch: string } | null>(null);
+  const branch =
+    checkedOut && checkedOut.taskId === task.id && checkedOut.raw === rawBranch ? checkedOut.branch : rawBranch;
+  const [branchesState, setBranchesState] = useState<{ repo: string | null; list: Branch[] }>({
+    repo: project?.workspace ? projectRoot : null,
+    list: [],
+  });
+  const loadBranchesSeq = useRef(0);
+  const currentRepo = project?.workspace ? projectRoot : null;
+  useEffect(() => {
+    loadBranchesSeq.current += 1;
+  }, [currentRepo]);
+  const branches = branchesState.repo === currentRepo ? branchesState.list : [];
+  const loadBranches = useCallback(() => {
+    if (typeof commands.vcsBranches !== "function") return;
+    const seq = ++loadBranchesSeq.current;
+    const repo = currentRepo;
+    void call(commands.vcsBranches(repo))
+      .then((list) => {
+        if (loadBranchesSeq.current === seq) setBranchesState({ repo, list });
+      })
+      .catch(() => undefined);
+  }, [currentRepo]);
   const pickedModel = task.status !== "archived" && task.config.some((o) => o.category === "model");
   const added = changes?.reduce((n, c) => n + c.added, 0) ?? 0;
   const removed = changes?.reduce((n, c) => n + c.removed, 0) ?? 0;
+  const filesLabel = changes?.length
+    ? tx(changes.length === 1 ? "1 changed file" : "{count} changed files").replace("{count}", String(changes.length))
+    : "";
+  const commitsLabel = tx(commits.length === 1 ? "1 commit" : "{count} commits").replace(
+    "{count}",
+    String(commits.length),
+  );
   return (
     <div
       className={styles.statusBar}
@@ -66,9 +102,9 @@ export function SessionStatus({
       {/* Where the task works, in one quiet line like the new-task page: project (in a workspace), branch, worktree. */}
       <span className={styles.where} title={task.cwd}>
         {/* Which agent runs the task: with several tasks side by side, this tells their answers apart. */}
-        <span className={styles.fact} title={providerName(task.provider)}>
-          <Icon name={providerIcon(task.provider)} size={13} />
-          <span className={styles.factText}>{providerName(task.provider)}</span>
+        <span className={styles.fact} title={agentName}>
+          <Icon name={icon} size={13} />
+          <span className={clsx(styles.factText, styles.providerName)}>{agentName}</span>
         </span>
         {project?.workspace && projectName && (
           <span className={styles.fact}>
@@ -77,15 +113,39 @@ export function SessionStatus({
           </span>
         )}
         {branch && (
-          <span className={styles.fact}>
-            <Icon name="branch" size={13} />
-            <span className={styles.factText}>{branch}</span>
+          // A local task's branch is the project's; both local and worktree sessions can switch branches when idle.
+          <span className={clsx(styles.fact, local && styles.shownElsewhere)}>
+            <AgentBranchPicker
+              mode="checkout"
+              branches={branches}
+              value={branch}
+              repo={local ? (project?.workspace ? projectRoot : null) : null}
+              taskId={local ? undefined : task.id}
+              disabled={busy || task.status === "archived"}
+              title={
+                busy
+                  ? tx("Stop the current turn to switch branches")
+                  : local
+                    ? tx`Branch: ${branch}`
+                    : tx`Worktree branch: ${branch}`
+              }
+              onOpen={loadBranches}
+              onCheckedOut={(next) => setCheckedOut({ taskId: task.id, raw: rawBranch, branch: next })}
+            />
           </span>
         )}
         {!local && (
-          <span className={styles.fact}>
+          <button
+            type="button"
+            className={styles.statusChip}
+            title={tx`Worktree: ${task.cwd} (click to copy path)`}
+            onClick={() => {
+              void navigator.clipboard?.writeText(task.cwd);
+              notifications().notify({ level: "info", title: tx("Copied worktree path"), body: task.cwd });
+            }}
+          >
             <T>Worktree</T>
-          </span>
+          </button>
         )}
         {task.model && !pickedModel && <span className={styles.fact}>{task.model}</span>}
         {!!task.stats?.compressions && (
@@ -96,7 +156,8 @@ export function SessionStatus({
       </span>
       {/* Ready is the usual state: only the others are worth a word. */}
       {task.status !== "ready" && (
-        <span className={styles.state}>
+        // The composer shows a running or waiting task; a usage limit says when it resets, nowhere else.
+        <span className={clsx(styles.state, task.status !== "limited" && styles.shownElsewhere)}>
           <T>{statusLabel(task.status)}</T>
           {task.status === "limited" && task.resetsMs != null && ` · ${tx`resets ${formatSentAt(task.resetsMs)}`}`}
         </span>
@@ -109,75 +170,34 @@ export function SessionStatus({
         {(!!changes?.length || !!commits.length) && (
           <span className={styles.statusChips}>
             {!!changes?.length && (
-              <button type="button" className={styles.statusChip} aria-expanded={changesOpen} onClick={onToggleChanges}>
+              <button type="button" className={styles.statusChip} title={filesLabel} onClick={onOpenChanges}>
                 <Icon name="edit" size={12} />
                 {/* The counts are the chip's own items, so its gap spaces them and the label can still truncate. */}
-                <span className={styles.statusChipLabel}>
-                  {tx(changes.length === 1 ? "1 changed file" : "{count} changed files").replace(
-                    "{count}",
-                    String(changes.length),
-                  )}
+                <span className={styles.statusChipLabel}>{filesLabel}</span>
+                <span className={styles.statusChipCount} aria-hidden>
+                  {changes.length}
                 </span>
                 {added > 0 && <span className={styles.added}>+{added}</span>}
                 {removed > 0 && <span className={styles.removed}>−{removed}</span>}
               </button>
             )}
             {!!commits.length && (
-              <button type="button" className={styles.statusChip} aria-expanded={changesOpen} onClick={onToggleChanges}>
+              <button type="button" className={styles.statusChip} title={commitsLabel} onClick={onOpenChanges}>
                 <Icon name="commit" size={12} />
-                <span className={styles.statusChipLabel}>
-                  {tx(commits.length === 1 ? "1 commit" : "{count} commits").replace("{count}", String(commits.length))}
+                <span className={styles.statusChipLabel}>{commitsLabel}</span>
+                <span className={styles.statusChipCount} aria-hidden>
+                  {commits.length}
                 </span>
               </button>
             )}
           </span>
         )}
-        <span className={styles.statusMeters}>
-          <Meters task={task} entries={entries} />
-          {hasTaskTerminal(task, projectRoot) && <StatusActions task={task} />}
-        </span>
+        {hasTaskTerminal(task, projectRoot) && (
+          <span className={styles.statusMeters}>
+            <StatusActions task={task} />
+          </span>
+        )}
       </span>
     </div>
-  );
-}
-
-/**
- * Context use, usage limits and cost (when the agent reports them) and the time spent on
- * the task, each as Settings › Agents › Chat allows.
- */
-function Meters({ task, entries }: { task: AgentTask; entries: AgentEntry[] | null }) {
-  const tx = useTx();
-  const show = useProject((s) => s.settings?.agents);
-  const busy = isBusy(task.status);
-  const now = useNow(busy ? 1000 : 60_000);
-  const usage = show?.showContextUsage !== false ? task.usage : null;
-  const reported = useAgents((s) => s.limits.get(task.provider));
-  const limits = show?.showUsageLimits !== false ? (reported ?? []) : [];
-  const cost = show?.showCost === true ? task.usage?.cost : null;
-  const turnTokens = show?.showContextUsage !== false && !busy ? task.stats?.tokens : null;
-  const work = show?.showWorkTime !== false && entries ? workTime(entries, busy ? now : null) : 0;
-  return (
-    <span className={styles.meters}>
-      {usage && <ContextMeter key={task.id} task={task} usage={usage} />}
-      {turnTokens && <span title={tx("Tokens of the last turn")}>{turnTokensLabel(turnTokens)}</span>}
-      {limits.map((l) => (
-        <Limit key={l.window} limit={l} now={now} />
-      ))}
-      {cost && <span title={tx("What the session has cost so far, as the agent reports it")}>{costLabel(cost)}</span>}
-      {work >= 1000 && <span title={tx("Time the agent spent on this task")}>{formatDuration(work)}</span>}
-    </span>
-  );
-}
-
-/** A usage-limit window: "5h 19%", when it resets in the tooltip. */
-function Limit({ limit, now }: { limit: AgentLimit; now: number }) {
-  const label = limitLabel(limit, now);
-  return (
-    <span className={styles.meter} title={label.detail} aria-label={label.detail}>
-      <span className={styles.usageBar} aria-hidden>
-        <span style={{ width: `${label.percent}%` }} />
-      </span>
-      {label.short}
-    </span>
   );
 }

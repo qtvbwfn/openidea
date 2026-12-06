@@ -91,15 +91,10 @@ export function countUsages(usages: readonly Usage[]): ReplaceCounts {
 }
 
 /** "Replace 3 occurrences in 2 files" for the confirmation dialog. */
-export function confirmText(c: ReplaceCounts, pattern: string, replacement: string): string {
-  const occ = `${c.usages} occurrence${c.usages === 1 ? "" : "s"}`;
-  const files = `${c.files} file${c.files === 1 ? "" : "s"}`;
-  return `Replace ${occ} of '${pattern}' with '${replacement}' in ${files}?`;
-}
-
-/** Confirmation for Replace All once the search hit its limit (the count shown is not the total). */
-export function confirmAllText(pattern: string, replacement: string): string {
-  return tx`Replace every occurrence of '${pattern}' with '${replacement}' in the scope? The search hit its limit, so it runs again to find the occurrences not listed.`;
+export function confirmText({ usages, files }: ReplaceCounts): string {
+  if (usages === 1) return tx("Replace 1 occurrence in 1 file?");
+  if (files === 1) return tx`Replace ${usages} occurrences in 1 file?`;
+  return tx`Replace ${usages} occurrences in ${files} files?`;
 }
 
 /** Toggles exclusion of every usage in `groups` (all excluded → include them again). */
@@ -199,7 +194,7 @@ export function startReplace(
   let cancelled = false;
   const result = (async () => {
     await deps.synced(r.allInScope ? null : r.targets.map((t) => t.path));
-    if (cancelled) return { files: 0, replacements: 0, failed: 0, cancelled: true, elapsedMs: 0 };
+    if (cancelled) return { files: 0, replacements: 0, failed: 0, unsaved: 0, cancelled: true, elapsedMs: 0 };
     const progress: ReplaceProgress = { done: 0, total: r.targets.length, replacements: 0, failures: [] };
     let summary: ReplaceSummary | null = null;
     await deps.start(request, r, (e) => {
@@ -218,6 +213,7 @@ export function startReplace(
         files: 0,
         replacements: progress.replacements,
         failed: progress.failures.length,
+        unsaved: 0,
         cancelled,
         elapsedMs: 0,
       }
@@ -245,10 +241,46 @@ export function loadReplacePreview(
   return call(commands.replacePreview(query, replacement, preserveCase, path, only));
 }
 
+/** Rejects when `replacement` can't be used with the query: a regex template naming a group it lacks. */
+export async function validateReplacement(query: SearchQuery, replacement: string): Promise<void> {
+  await call(commands.searchValidate(query, replacement));
+}
+
 export function summaryText(s: ReplaceSummary): string {
   const occ = `${s.replacements} occurrence${s.replacements === 1 ? "" : "s"}`;
   const files = `${s.files} file${s.files === 1 ? "" : "s"}`;
+  if (s.unsaved) return unsavedSummaryText(s);
   return `${s.cancelled ? "Stopped after replacing" : "Replaced"} ${occ} in ${files}${s.failed ? ` (${s.failed} failed)` : ""}`;
+}
+
+/**
+ * Whole sentences, so the notification translates them through its source-text templates;
+ * each starts with its own words, so they can't match other text such as a file name.
+ */
+function unsavedSummaryText({ replacements: n, files, failed, unsaved, cancelled }: ReplaceSummary): string {
+  // A file counts once something was replaced in it, so `n >= files >= 1` here.
+  if (cancelled) {
+    if (failed) {
+      if (n === 1)
+        return `Stopped after replacing 1 occurrence in 1 file (${failed} failed, ${unsaved} not saved: changed on disk)`;
+      if (files === 1)
+        return `Stopped after replacing ${n} occurrences in 1 file (${failed} failed, ${unsaved} not saved: changed on disk)`;
+      return `Stopped after replacing ${n} occurrences in ${files} files (${failed} failed, ${unsaved} not saved: changed on disk)`;
+    }
+    if (n === 1) return `Stopped after replacing 1 occurrence in 1 file (${unsaved} not saved: changed on disk)`;
+    if (files === 1)
+      return `Stopped after replacing ${n} occurrences in 1 file (${unsaved} not saved: changed on disk)`;
+    return `Stopped after replacing ${n} occurrences in ${files} files (${unsaved} not saved: changed on disk)`;
+  }
+  if (failed) {
+    if (n === 1) return `Replaced 1 occurrence in 1 file (${failed} failed, ${unsaved} not saved: changed on disk)`;
+    if (files === 1)
+      return `Replaced ${n} occurrences in 1 file (${failed} failed, ${unsaved} not saved: changed on disk)`;
+    return `Replaced ${n} occurrences in ${files} files (${failed} failed, ${unsaved} not saved: changed on disk)`;
+  }
+  if (n === 1) return `Replaced 1 occurrence in 1 file (${unsaved} not saved: changed on disk)`;
+  if (files === 1) return `Replaced ${n} occurrences in 1 file (${unsaved} not saved: changed on disk)`;
+  return `Replaced ${n} occurrences in ${files} files (${unsaved} not saved: changed on disk)`;
 }
 
 export interface PreviewLine {

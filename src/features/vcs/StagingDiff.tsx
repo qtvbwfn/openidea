@@ -187,6 +187,9 @@ export function StagingDiff({
     return { ...loaded, index: base, model: compareThreeTexts([head, liveIndex, liveLocal]) };
   }, [loaded, local, localText, indexDoc, indexState.base, indexState.text, metadataLoading]);
   const snapshot = useRangeSnapshot(data.stagingRange, full);
+  const headSide = snapshot?.head ?? versions?.left ?? data.left;
+  const headTitlePath = (headSide.type === "rev" && headSide.path) || data.path;
+  const indexTitlePath = snapshot?.indexPath ?? indexPath ?? data.path;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState(-1);
@@ -347,8 +350,10 @@ export function StagingDiff({
       if (!next || !shown) return;
       revealedRequest.current = request;
       const remembered = position.current;
-      if (!remembered && data.reveal && snapshot?.model.changes.length) {
-        reveal(next, data.reveal === "first" ? 0 : snapshot.model.changes.length - 1);
+      // Without a line to show, the diff opens at its first difference, as IDEA's does.
+      const to = data.reveal ?? (data.line == null ? "first" : undefined);
+      if (!remembered && to && snapshot?.model.changes.length) {
+        reveal(next, to === "first" ? 0 : snapshot.model.changes.length - 1);
         return;
       }
       const initial = data.lineSide === "middle" ? 1 : data.lineSide === "left" ? 0 : 2;
@@ -557,6 +562,11 @@ export function StagingDiff({
       <ThreePaneDiff
         path={data.path}
         labels={labels}
+        titlePaths={[
+          headTitlePath === indexTitlePath ? undefined : headTitlePath,
+          indexTitlePath,
+          data.path === indexTitlePath ? undefined : data.path,
+        ]}
         model={snapshot?.model ?? null}
         controls={controls}
         onEditors={onEditors}

@@ -1,22 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CheckoutOptions, FileStatus } from "@/bindings";
 import { bindingsFor, normalizeBinding, registerKeyClaim, shortcutLabel } from "@/platform/keymap";
-import { Dialog, Icon, IconButton, T, Tree, fileIconName, showContextMenu, type DialogButton } from "@/ui";
+import { Button, Dialog, Icon, IconButton, T, Tree, fileIconName, showContextMenu, type DialogButton } from "@/ui";
 import { showRollbackDialog } from "./changeOps";
 import { isNestedRepoEntry } from "./submoduleRollback";
 import { groupOf, isPartiallyStaged } from "./changes";
-import { workingDiffData, withChain } from "./diffInput";
+import { workingDiffData, withChain, type DiffData } from "./diffInput";
+import { useDiffSource } from "./diffSource";
 import { openDialog } from "./dialogs";
 import { dirKeys, type FileTreeNode } from "./fileTree";
 import { filesUnder } from "./logChanges";
-import { baseName, effectiveKind, KIND_COLOR, rootOf } from "./model";
+import { baseName, dirName, effectiveKind, KIND_COLOR, rootOf } from "./model";
 import { repositoryPath } from "./repositoryPaths";
 import { refreshNow, repoName, useVcs } from "./store";
 import { useWorkflowSettings } from "@/platform/workflowSettings";
 import styles from "./LocalChangesReviewDialog.module.css";
 
 export type AffectedFiles = readonly [repo: string | null, files: readonly string[]];
-type ReviewMode = "checkout" | "merge" | "blockedMerge";
+type ReviewMode = "checkout" | "merge" | "blockedMerge" | "svnMerge";
 type ReviewDecision = { mode: CheckoutOptions["mode"]; files: AffectedFiles[] };
 
 const operationText = {
@@ -39,6 +40,17 @@ const operationText = {
     cancel: "Don't Merge",
     shelve: "Smart Merge shelves your changes and restores them after merging.",
     stash: "Smart Merge stashes your changes and restores them after merging.",
+  },
+  svnMerge: {
+    title: "Subversion Local Changes",
+    wouldOverwrite:
+      "There are uncommitted local changes in this working copy. Review or roll them back before merging, or continue anyway.",
+    cleared: "The listed local changes are gone. You can retry merging.",
+    regular: "Merge",
+    smart: "Merge",
+    cancel: "Don't Merge",
+    shelve: "",
+    stash: "",
   },
 };
 
@@ -124,8 +136,9 @@ function LocalChangesReviewDialog({
     Array.from(new Map(rows.flatMap(({ status }) => (status ? [[status.path, status] as const] : []))).values());
   const chosen = uniqueChanges(picked.length ? picked : files.slice(0, 1));
 
-  const showDiff = (selection: readonly FileStatus[]) => {
-    if (!selection.length) return;
+  /** `selection`'s diff with the dialog's files as the chain; a partly staged file shows each side. */
+  const reviewDiff = (selection: readonly FileStatus[]): DiffData | null => {
+    if (!selection.length) return null;
     const chain = selection.length > 1 ? selection : uniqueChanges(files);
     const items = chain.flatMap((file) => {
       const worktree = workingDiffData(file.path);
@@ -134,9 +147,13 @@ function LocalChangesReviewDialog({
       return [{ ...staged, left: worktree.left }, workingDiffData(file.path, undefined, "unstaged")];
     });
     const index = items.findIndex((item) => item.path === selection[0]?.path);
-    if (index < 0) return;
+    return index < 0 ? null : withChain(items, index);
+  };
+  const showDiff = (selection: readonly FileStatus[]) => {
+    const diff = reviewDiff(selection);
+    if (!diff) return;
     void import("./diffDialog").then(({ openDiffDialog }) => {
-      if (content.current?.isConnected) openDiffDialog(withChain(items, index));
+      if (content.current?.isConnected) openDiffDialog(diff);
     });
   };
 
@@ -152,22 +169,17 @@ function LocalChangesReviewDialog({
   useEffect(() =>
     registerKeyClaim((event, stroke) => {
       if (rollingBack || !(event.target instanceof Node) || !content.current?.contains(event.target)) return false;
-      for (const [action, run] of [
-        ["vcs.showDiff", () => showDiff(chosen)],
-        ["vcs.rollback", () => void rollback()],
-      ] as const) {
-        if (!bindingsFor(action).some((binding) => normalizeBinding(binding) === stroke)) continue;
-        event.preventDefault();
-        event.stopPropagation();
-        run();
-        return true;
-      }
-      return false;
+      if (!bindingsFor("vcs.rollback").some((binding) => normalizeBinding(binding) === stroke)) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      void rollback();
+      return true;
     }),
   );
+  useDiffSource(content, rollingBack ? null : { diff: () => reviewDiff(chosen), show: () => showDiff(chosen) });
 
   const blocked = files.length > 0;
-  const text = operationText[operation === "checkout" ? "checkout" : "merge"];
+  const text = operationText[operation === "checkout" ? "checkout" : operation === "svnMerge" ? "svnMerge" : "merge"];
   const reviewOnly = operation === "blockedMerge";
   const buttons: DialogButton[] = reviewOnly
     ? [{ label: "Close", role: "cancel", disabled: rollingBack }]
@@ -180,15 +192,6 @@ function LocalChangesReviewDialog({
         },
         { label: text.cancel, role: "cancel", disabled: rollingBack },
       ];
-  if (operation === "checkout") {
-    buttons.splice(1, 0, {
-      label: "Force Checkout",
-      role: "extra",
-      title: "Discard local changes in affected repositories",
-      disabled: !blocked || rollingBack,
-      onClick: () => onDone({ mode: "force", files: visible }),
-    });
-  }
   return (
     <Dialog
       open
@@ -201,11 +204,29 @@ function LocalChangesReviewDialog({
       minHeight={300}
       resizable="both"
       buttons={buttons}
+      footerStart={
+        operation === "checkout" && (
+          <Button
+            title="Discard local changes in affected repositories"
+            disabled={!blocked || rollingBack}
+            onClick={() => onDone({ mode: "force", files: visible })}
+          >
+            Force Checkout
+          </Button>
+        )
+      }
     >
       <div ref={content} className={styles.content}>
-        <p>
-          <T>{blocked ? text.wouldOverwrite : text.cleared}</T>
-        </p>
+        <div className={styles.intro}>
+          <p>
+            <T>{blocked ? text.wouldOverwrite : text.cleared}</T>
+          </p>
+          {blocked && !reviewOnly && operation !== "svnMerge" && (
+            <p className={styles.hint}>
+              <T>{text[policy]}</T>
+            </p>
+          )}
+        </div>
         <div className={styles.review}>
           <div className={styles.toolbar}>
             <IconButton
@@ -269,27 +290,23 @@ function LocalChangesReviewDialog({
             className={styles.tree}
             renderNode={(node) => {
               const file = node.file;
+              const name = file ? baseName(node.name) : node.name;
+              const directory = file ? dirName(node.name) : "";
               const kind = file?.status && effectiveKind(file.status);
               return (
                 <>
-                  <Icon name={file ? fileIconName(baseName(node.name)) : "folder"} size={16} />
-                  <span
-                    className={styles.path}
-                    title={node.name}
-                    style={{ color: kind ? KIND_COLOR[kind] : undefined }}
-                  >
-                    {node.name}
+                  <Icon className={styles.nodeIcon} name={file ? fileIconName(name) : "folder"} size={16} />
+                  <span className={styles.fileLabel} title={node.name}>
+                    <span className={styles.fileName} style={{ color: kind ? KIND_COLOR[kind] : undefined }}>
+                      {name}
+                    </span>
+                    {directory && <span className={styles.directory}>{directory}</span>}
                   </span>
                 </>
               );
             }}
           />
         </div>
-        {blocked && !reviewOnly && (
-          <p className={styles.hint}>
-            <T>{text[policy]}</T>
-          </p>
-        )}
       </div>
     </Dialog>
   );

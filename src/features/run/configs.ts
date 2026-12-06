@@ -1,7 +1,19 @@
 import { formatArgs } from "@/platform/commandLine";
 /** Run configuration helpers: grouping, overriding, validation and argument parsing. */
 import type { RunConfig } from "@/platform/ipc";
-import { useRunConfigTypes } from "@/workbench/contributions";
+import { useRunConfigTypes, type RunConfigTypeContribution } from "@/workbench/contributions";
+
+function matchingType(config: Pick<RunConfig, "kind"> & { id?: string }): RunConfigTypeContribution | undefined {
+  const types = useRunConfigTypes.getState().types;
+  const exact = types.get(config.kind);
+  if (exact) return exact;
+  if (config.kind === "plugin" && config.id?.startsWith("plugin:")) {
+    for (const t of types.values()) {
+      if (t.matches?.(config as RunConfig)) return t;
+    }
+  }
+  return undefined;
+}
 
 const KIND_LABELS: Record<string, string> = {
   npm: "npm",
@@ -13,6 +25,8 @@ const KIND_LABELS: Record<string, string> = {
   go: "Go",
   python: "Python",
   pytest: "pytest",
+  unittest: "Python unittest",
+  doctest: "Python doctest",
   phpunit: "PHPUnit",
   composer: "Composer",
   make: "Make",
@@ -75,9 +89,12 @@ export const KIND_CATEGORIES: Record<string, string> = {
   node: "JavaScript",
   bun: "JavaScript",
   deno: "JavaScript",
+  cypress: "JavaScript",
   "node-remote": "JavaScript",
   python: "Python",
   pytest: "Python",
+  unittest: "Python",
+  doctest: "Python",
   "python-remote": "Python",
   cargo: "Rust",
   rustc: "Rust",
@@ -108,7 +125,12 @@ export function categoryOf(kind: string): string {
   return useRunConfigTypes.getState().types.get(kind)?.group ?? KIND_CATEGORIES[kind] ?? "Others";
 }
 
-export function configIcon(config: Pick<RunConfig, "kind" | "isTest">): string {
+export function kindLabel(kind: string): string {
+  const type = useRunConfigTypes.getState().types.get(kind);
+  return type?.label ?? KIND_LABELS[kind] ?? (kind ? kind[0]!.toUpperCase() + kind.slice(1) : "Other");
+}
+
+export function configIcon(config: Pick<RunConfig, "kind" | "isTest"> & { id?: string }): string {
   if (config.isTest) return "check";
   switch (config.kind) {
     case "compound":
@@ -166,6 +188,7 @@ export function configIcon(config: Pick<RunConfig, "kind" | "isTest">): string {
     case "r":
       return "file-r";
     case "swift":
+    case "swiftpm":
       return "file-swift";
     case "dart":
       return "file-dart";
@@ -185,12 +208,16 @@ export function configIcon(config: Pick<RunConfig, "kind" | "isTest">): string {
       return "file-binary";
     case "python":
     case "pytest":
+    case "unittest":
+    case "doctest":
       return "file-python";
     case "phpunit":
     case "composer":
       return "file-php";
+    case "dart-command":
+      return "file-dart";
     default:
-      return useRunConfigTypes.getState().types.get(config.kind)?.icon ?? "terminal";
+      return matchingType(config)?.icon ?? "terminal";
   }
 }
 
@@ -228,6 +255,22 @@ export function upsertConfig(configs: readonly RunConfig[], edited: RunConfig): 
   const out = [...configs];
   out[i] = next;
   return out;
+}
+
+/**
+ * The saved configurations after "Create Run Configuration" for `config`, or `null` when one with
+ * its id is already saved: that one opens as the user left it. Gutter and tool-window actions
+ * build their configuration with a fixed id, so saving it again would reset the user's edits
+ * (a Dockerfile configuration's bound ports, #6047).
+ */
+export function createdConfigs(
+  configs: readonly RunConfig[],
+  temporary: readonly string[],
+  config: RunConfig,
+): RunConfig[] | null {
+  const saved = configs.filter((c) => !c.detected && !temporary.includes(c.id));
+  if (saved.some((c) => c.id === config.id)) return null;
+  return [...saved, { ...config, detected: false }];
 }
 
 export function removeConfig(configs: readonly RunConfig[], id: string): RunConfig[] {
@@ -291,6 +334,9 @@ export function moduleTaskError(config: RunConfig, target: string): string | nul
   return null;
 }
 
+/** Before launch tasks complete without a target (`tomcatBuild` is `TOMCAT_BUILD_TASK`, Tomcat's artifact Build). */
+const TARGETLESS_TASKS = new Set(["build", "buildArtifacts", "dotnetBuild", "run", "tomcatBuild"]);
+
 export function validateConfig(config: RunConfig, all: readonly RunConfig[] = []): ConfigErrors {
   const errors: ConfigErrors = {};
   if (!config.name.trim()) errors.name = "Name is required";
@@ -302,8 +348,10 @@ export function validateConfig(config: RunConfig, all: readonly RunConfig[] = []
     else if (compoundCycle(config, all)) errors.compound = "A compound configuration can't include itself";
     else if (children.some((id) => !all.some((c) => c.id === id)))
       errors.compound = "Some configurations no longer exist";
-  } else if (!config.command.trim() && !useRunConfigTypes.getState().types.get(config.kind)?.debugOnly)
-    errors.command = "Command is required";
+  } else {
+    const type = matchingType(config);
+    if (!config.command.trim() && !type?.debugOnly && !type?.commandOptional) errors.command = "Command is required";
+  }
   for (const t of config.beforeLaunch ?? []) {
     if (
       (t.kind === "run" || (t.kind === "build" && t.target)) &&
@@ -313,13 +361,7 @@ export function validateConfig(config: RunConfig, all: readonly RunConfig[] = []
     else if (t.kind === "buildModule") {
       const error = moduleTaskError(config, t.target ?? "");
       if (error) errors.beforeLaunch = error;
-    } else if (
-      t.kind !== "build" &&
-      t.kind !== "buildArtifacts" &&
-      t.kind !== "dotnetBuild" &&
-      t.kind !== "run" &&
-      !(t.target ?? "").trim()
-    )
+    } else if (!TARGETLESS_TASKS.has(t.kind) && !(t.target ?? "").trim())
       errors.beforeLaunch = "A before launch task is incomplete";
   }
   for (const key of Object.keys(config.env)) {

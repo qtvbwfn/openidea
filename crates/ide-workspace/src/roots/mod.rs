@@ -13,7 +13,7 @@ mod java;
 mod maven;
 mod tsconfig;
 
-pub use detect::{affects_roots, detect};
+pub use detect::{PYTHON_FILES, affects_roots, detect};
 pub use java::unmanaged_java_source_paths;
 pub use tsconfig::alias_map;
 
@@ -47,6 +47,14 @@ pub struct SourceFolder {
     /// Build file the root was detected from (`"pom.xml"`, `"app/build.gradle.kts"`);
     /// `None` for a folder the user marked.
     pub detected_from: Option<String>,
+}
+
+impl SourceFolder {
+    /// Whether this root is an auto-detected excluded linked Git worktree.
+    pub fn is_detected_worktree(&self) -> bool {
+        self.kind == RootKind::Excluded
+            && self.detected_from.as_deref().is_some_and(|from| from == ".git" || from.ends_with("/.git"))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]

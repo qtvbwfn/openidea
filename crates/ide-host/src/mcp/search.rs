@@ -650,6 +650,7 @@ async fn text_search(call: Call, is_regex: bool) -> IdeResult<Output> {
         max_matches,
         context: Default::default(),
         include_excluded: call.flag("includeExcluded", false)?,
+        skip_large_files: false,
     };
     if is_regex && let Err(e) = ide_search::match_ranges("", &query) {
         return Err(IdeError::invalid(format!("Invalid regex pattern: {pattern} ({})", e.message)));
@@ -938,8 +939,10 @@ impl Walk {
                 continue;
             }
             let Ok(in_base) = entry.path.strip_prefix(base) else { continue };
+            let in_base = in_base.to_string_lossy().replace('\\', "/");
             let mask = self.excludes.iter().find(|(b, _)| b == base).map(|(_, m)| m);
-            if mask.is_some_and(|m| !m.matches(&in_base.to_string_lossy().replace('\\', "/"))) {
+            if mask.is_some_and(|m| !m.matches(&in_base) || (entry.kind == EntryKind::Dir && m.excludes_dir(&in_base)))
+            {
                 continue;
             }
             match entry.kind {

@@ -171,7 +171,7 @@ it("keeps the RunConfig through debug.startConfig and reruns through its debug p
     await rerunSession(42);
     expect(ipc.debugStop).toHaveBeenCalledWith(42);
     // Rerun keeps the session's origin so Services-owned sessions stay in Services.
-    expect(restart).toHaveBeenCalledWith({ config, origin: undefined });
+    expect(restart).toHaveBeenCalledWith({ config, origin: undefined, saved: true });
   } finally {
     dispose();
     unregister();
@@ -185,7 +185,7 @@ it("reruns a debug service in place without showing the Debug tool window", asyn
   try {
     await executeAction("debug.startConfig", config);
     await rerunSession(42, { show: false });
-    expect(restart).toHaveBeenCalledWith({ config, show: false });
+    expect(restart).toHaveBeenCalledWith({ config, saved: true, show: false });
   } finally {
     dispose();
     unregister();

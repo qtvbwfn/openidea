@@ -2,6 +2,7 @@ import { registerAction, registerActions, retitleAction, type Action } from "@/p
 import { setContext } from "@/platform/context";
 import { formatMessage, tx } from "@/platform/i18n";
 import { occurrenceNavigator, showStatusInfo, useContributions } from "../contributions";
+import { scrollFocusedTreeToCenter } from "@/ui/Tree";
 import { isDistractionFree, setDistractionFree } from "../distractionFree";
 import { focusEditor } from "../focus";
 import { chooseItem, promptInput } from "../inputDialogs";
@@ -18,10 +19,12 @@ import {
   useToolWindowLayouts,
 } from "./layouts";
 import { closeSelectedContent } from "./content";
+import { toggleMoreToolWindowsSide } from "./stripes";
 import {
   activateToolWindow,
   hideActiveToolWindow,
   hideAllToolWindows,
+  hideSideToolWindows,
   hideToolWindow,
   jumpToLastToolWindow,
   lastUsedToolWindow,
@@ -218,6 +221,12 @@ export function installToolWindowActions(): () => void {
 
   const disposeStatic = registerActions([
     {
+      id: "toolwindow.moveMore",
+      title: "Move More Tool Windows Button",
+      category: "Window",
+      run: toggleMoreToolWindowsSide,
+    },
+    {
       id: "toolwindow.hideAll",
       title: "Hide All Tool Windows",
       category: "Window",
@@ -241,6 +250,15 @@ export function installToolWindowActions(): () => void {
       run: hideActiveToolWindow,
     },
     {
+      // IDEA's HideSideWindows: every window on the active window's side.
+      id: "toolwindow.hideSide",
+      title: "Hide Side Tool Windows",
+      category: "Window",
+      keywords: ["tool window"],
+      when: "projectOpen && !popupOpen",
+      run: hideSideToolWindows,
+    },
+    {
       // Close Content, as IDEA (⌘W / Ctrl+F4 in a tool window): the selected closable tab, else the window.
       id: "toolwindow.closeContent",
       title: "Close Tool Window Tab",
@@ -258,6 +276,14 @@ export function installToolWindowActions(): () => void {
       category: "Window",
       when: "toolWindowFocus && !popupOpen",
       run: () => focusEditor(),
+    },
+    {
+      id: "tree.scrollToCenter",
+      title: "Scroll Tree to Center",
+      category: "Navigate",
+      keywords: ["tree", "selection", "scroll to center"],
+      when: "treeFocus && !popupOpen",
+      run: () => scrollFocusedTreeToCenter(),
     },
     {
       id: "navigate.nextOccurrence",

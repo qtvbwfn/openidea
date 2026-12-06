@@ -1,3 +1,4 @@
+import { SearchHistoryMenu } from "@/ui/SearchHistoryMenu";
 import {
   useEffect,
   useId,
@@ -10,11 +11,13 @@ import {
 } from "react";
 import clsx from "clsx";
 import { openEditorPaths, useEditorRegistry } from "@/editor/api";
+import { disambiguateTitles } from "@/editor/core/model/tabTitles";
 import { executeAction } from "@/platform/actions";
+import { choosePath } from "@/platform/choosePath";
 import { setContext } from "@/platform/context";
 import { t, useTxTemplate, tx, txPart } from "@/platform/i18n";
 import { formatBinding, hostBinding, registerKeyClaim, shortcutLabel } from "@/platform/keymap";
-import { call, commands, isTauri, onIdeEvent } from "@/platform/ipc";
+import { call, commands, onIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { useProjectModules } from "@/platform/projectRoots";
 import { EDIT_SCOPES_ACTION, useCustomScopeList } from "@/platform/search";
@@ -39,14 +42,12 @@ import {
 } from "@/ui";
 import { useRowHeight } from "@/ui/density";
 import { maybeEditorService, notifications } from "@/workbench/contributions";
-import { confirm } from "@/workbench/messages";
 import { basename, dirname, openLocation } from "../common/open";
 import { CodePreview, MatchText, ReplaceDiffPreview } from "./parts";
 import { clearPreviewCache } from "./preview";
+import { confirmReplacement } from "./ReplaceAllConfirmation";
 import {
   NO_MARKS,
-  confirmAllText,
-  confirmText,
   countUsages,
   groupState,
   loadReplacePreview,
@@ -74,7 +75,6 @@ import {
   customScopeName,
   customScopeValue,
   describeQuery,
-  findHistory,
   hideFindPopup,
   recentMasks,
   rememberFindString,
@@ -95,20 +95,13 @@ import {
   type NamedScope,
   type ScopeTab,
 } from "./store";
+import { useReplacementError } from "./useReplacementError";
 import { ipcFindDeps, openInFindWindow } from "./windowStore";
 import styles from "./FindInFiles.module.css";
 
 /** The Directory scope's browse button: a folder chooser opened at the current directory. */
 async function chooseDirectory(current: string): Promise<string | null> {
-  if (!isTauri()) return null;
-  const { open } = await import("@/platform/dialog");
-  const picked = await open({
-    directory: true,
-    multiple: false,
-    title: tx("Select Search Directory"),
-    defaultPath: current || undefined,
-  });
-  return (Array.isArray(picked) ? picked[0] : picked) ?? null;
+  return choosePath({ directory: true, title: tx("Select Search Directory"), defaultPath: current });
 }
 
 const POPUP_MAX_MATCHES = 2000;
@@ -135,13 +128,6 @@ const NAMED_SCOPES: Array<{ value: BuiltinScope; label: string }> = [
   { value: "openFiles", label: "Open Files" },
   { value: "recentFiles", label: "Recently Viewed Files" },
 ];
-
-function displayDirectory(dir: string, root: string | null): string {
-  if (!root) return dir;
-  const prefix = root.endsWith("/") ? root : root + "/";
-  if (dir === root) return ".";
-  return dir.startsWith(prefix) ? dir.slice(prefix.length) || "." : dir;
-}
 
 function FindInFilesDialog() {
   const s = useFindPopup();
@@ -256,6 +242,11 @@ function FindInFilesDialog() {
   const queryKey = JSON.stringify(query);
 
   const stale = !!query && (state.stale || (state.query ? JSON.stringify(state.query) !== queryKey : !!s.pattern));
+  // An invalid pattern is reported at the pattern only, so the replacement waits for a checked one.
+  const replacementError = useReplacementError(
+    s.replace && !stale && state.status !== "invalid" ? query : null,
+    s.replacement,
+  );
   const currentQuery = useRef(queryKey);
   const [rerun, setRerun] = useState(0);
   useEffect(
@@ -282,8 +273,15 @@ function FindInFilesDialog() {
   }, [session, queryKey, rerun]);
 
   const rows = useMemo(() => matchRows(state.files), [state.files]);
+  // Files that share a name get the parent directory that tells them apart.
+  const directories = useMemo(
+    () => (workspace ? new Map<string, string>() : disambiguateTitles(state.files.map((f) => f.relPath))),
+    [state.files, workspace],
+  );
   const active = rows.length ? Math.min(sel.lead, rows.length - 1) : -1;
   const selected = active >= 0 ? rows[active] : undefined;
+  const previewDirectory = selected?.relPath.includes("/") ? dirname(selected.relPath) : "";
+  const previewParentStart = Math.max(0, previewDirectory.lastIndexOf("/"));
   const chosen = useMemo(() => selectedRows(rows, sel), [rows, sel]);
   const fileHighlights = useMemo(() => {
     if (stale || !selected) return [];
@@ -328,6 +326,7 @@ function FindInFilesDialog() {
   const canReplace = () =>
     !!query &&
     !stale &&
+    !replacementError &&
     !session.current.stale &&
     currentQuery.current === queryKey &&
     session.current.files === state.files;
@@ -346,22 +345,11 @@ function FindInFilesDialog() {
       void replaceAll(usages);
       return;
     }
-    const ok = await confirm({
-      title: "Replace All",
-      ok: "Replace",
-      message: (
-        <>
-          {allInScope
-            ? confirmAllText(s.pattern, s.replacement || "")
-            : confirmText(counts, s.pattern, s.replacement || "")}
-          {marks.excluded.size > 0 && (
-            <>
-              {" "}
-              <T>Excluded usages are skipped.</T>
-            </>
-          )}
-        </>
-      ),
+    const ok = await confirmReplacement({
+      counts: allInScope ? null : counts,
+      pattern: s.pattern,
+      replacement: s.replacement || "",
+      hasExclusions: marks.excluded.size > 0,
     });
     if (ok) void replaceAll(usages, allInScope);
   };
@@ -384,7 +372,7 @@ function FindInFilesDialog() {
       const summary = await run.result;
       notifications().notify({
         group: "search",
-        level: summary.failed ? "warning" : "info",
+        level: summary.failed || summary.unsaved ? "warning" : "info",
         title: summaryText(summary),
         body: summary.files === 1 ? basename(usages[0]!.path) : undefined,
         key: "search.replace",
@@ -559,23 +547,11 @@ function FindInFilesDialog() {
 
   const summary = stale ? (s.pattern ? tx("Updating results…") : "") : statusText(state);
   const maskItems: MenuItem[] = recentMasks().map((m) => ({
+    verbatim: true,
     label: m,
     checked: m === s.mask ? true : undefined,
     run: () => set({ mask: m, maskEnabled: true }),
   }));
-  const historyItems = (kind: "find" | "replace"): MenuItem[] => {
-    const h = findHistory(kind);
-    return h.length
-      ? [
-          { kind: "header", label: kind === "find" ? "Recent Searches" : "Recent Replacements" },
-          ...h.map((q) => ({
-            label: q,
-            verbatim: true,
-            run: () => set(kind === "find" ? { pattern: q } : { replacement: q }),
-          })),
-        ]
-      : [{ label: kind === "find" ? "No recent searches" : "No recent replacements", disabled: true }];
-  };
   const contextItems: MenuItem[] = SEARCH_CONTEXTS.map((c) => ({
     label: c.label,
     checked: c.value === s.context ? true : undefined,
@@ -650,6 +626,9 @@ function FindInFilesDialog() {
                     </>
                   )}
                   {workspace ? r.relPath : basename(r.relPath)}
+                  {directories.has(r.relPath) && (
+                    <span className={styles.rowDirectory}> {directories.get(r.relPath)}</span>
+                  )}
                 </span>{" "}
                 <span className={styles.rowLine}>{r.line + 1}</span>
               </span>
@@ -741,6 +720,7 @@ function FindInFilesDialog() {
               invalid={state.status === "invalid"}
               className={styles.field}
               multiline
+              maxRows={3}
               onHistory={() => setHistoryMenu("find")}
               toggles={[
                 {
@@ -779,8 +759,10 @@ function FindInFilesDialog() {
                 leadingIcon="replace"
                 placeholder="Replace"
                 aria-label="Replace with"
+                invalid={!!replacementError}
                 className={styles.field}
                 multiline
+                maxRows={3}
                 onHistory={() => setHistoryMenu("replace")}
                 toggles={[
                   {
@@ -795,6 +777,7 @@ function FindInFilesDialog() {
               />
             </div>
           )}
+          {replacementError && <div className={styles.error}>{txt(replacementError)}</div>}
         </div>
         <div className={styles.scopeRow}>
           <Tabs
@@ -807,12 +790,13 @@ function FindInFilesDialog() {
             }))}
             activeId={s.scopeTab}
             onSelect={(id) => selectScope(id as ScopeTab)}
+            keepFocusOnClick
           />
           <div className={styles.scopeDetail}>
             {s.scopeTab === "directory" && (
               <input
                 className={styles.dirInput}
-                value={displayDirectory(s.directory, root)}
+                value={s.directory}
                 placeholder={tx("Directory (relative to project root)")}
                 aria-label={tx("Directory")}
                 aria-invalid={!query || undefined}
@@ -838,8 +822,10 @@ function FindInFilesDialog() {
                 options={modules.map((m) => ({
                   value: m.path,
                   label: m.name || m.path || "Project",
+                  verbatim: !!(m.name || m.path),
                   icon: "module",
                   detail: m.path || undefined,
+                  verbatimDetail: true,
                 }))}
                 onChange={(v) => set({ module: v })}
                 aria-label="Module"
@@ -862,7 +848,9 @@ function FindInFilesDialog() {
                           ...customScopes.map((c) => ({
                             value: customScopeValue(c.name),
                             label: c.name,
+                            verbatim: true,
                             detail: c.pattern,
+                            verbatimDetail: true,
                           })),
                         ]
                       : []),
@@ -890,18 +878,23 @@ function FindInFilesDialog() {
               </SplitPanel>
               <SplitHandle hairline={false} />
               <SplitPanel id="preview" minSize={96}>
-                <div className={styles.previewHeader}>
-                  {selected ? (
-                    <span className={styles.previewPath}>
-                      <span className={styles.previewName}>{basename(selected.relPath)}</span>
-                      {selected.relPath.includes("/") && dirname(selected.relPath)}
-                    </span>
-                  ) : (
-                    <span />
-                  )}
-                </div>
+                {selected && (
+                  <div className={styles.previewHeader} title={selected.relPath}>
+                    <span className={styles.previewName}>{basename(selected.relPath)}</span>
+                    {previewDirectory && (
+                      <span className={styles.previewDirectory} dir="ltr">
+                        {previewParentStart > 0 && (
+                          <span className={styles.previewSegment}>{previewDirectory.slice(0, previewParentStart)}</span>
+                        )}
+                        <span className={clsx(styles.previewSegment, styles.previewParent)}>
+                          {previewDirectory.slice(previewParentStart)}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div className={styles.previewBox}>
-                  {!stale && previewMode && s.replace && selected ? (
+                  {!stale && previewMode && s.replace && selected && !replacementError ? (
                     <ReplaceDiffPreview
                       lines={diffPreview?.key === diffPreviewKey ? diffPreview.lines : null}
                       line={selected.line}
@@ -955,12 +948,16 @@ function FindInFilesDialog() {
             <div className={styles.footerGroup}>
               <Button
                 title={formatBinding("Shift+Alt+Enter")}
-                disabled={stale || !rows.length || busy || state.status === "searching"}
+                disabled={stale || !rows.length || busy || !!replacementError || state.status === "searching"}
                 onClick={() => void confirmReplaceAll()}
               >
                 <Mnemonic text={tx("Replace All")} char="A" />
               </Button>
-              <Button variant="primary" disabled={stale || !selected || busy} onClick={() => void replaceSelected()}>
+              <Button
+                variant="primary"
+                disabled={stale || !selected || busy || !!replacementError}
+                onClick={() => void replaceSelected()}
+              >
                 {pendingSelected > 1 ? txt(`Replace ${pendingSelected} Occurrences`) : <T>Replace</T>}
               </Button>
             </div>
@@ -974,12 +971,10 @@ function FindInFilesDialog() {
         placement="bottom-end"
         onClose={() => setMaskMenu(false)}
       />
-      <Menu
-        open={historyMenu !== null}
+      <SearchHistoryMenu
+        kind={historyMenu}
         anchor={historyMenu === "replace" ? replaceBoxRef : patternBoxRef}
-        items={historyMenu ? historyItems(historyMenu) : []}
-        placement="bottom-start"
-        aria-label="Recent searches"
+        onSelect={(value) => set(historyMenu === "replace" ? { replacement: value } : { pattern: value })}
         onClose={() => setHistoryMenu(null)}
       />
       <Menu

@@ -305,6 +305,18 @@ impl PathFilter {
         builder.build().flatten().filter(|e| e.file_type().is_some_and(|t| t.is_dir())).map(|e| e.into_path()).collect()
     }
 
+    /// The folders directly in `dir` that the index would walk.
+    pub(crate) fn child_dirs(&self, dir: &Path) -> Vec<PathBuf> {
+        let Some(mut builder) = self.walker(dir) else { return Vec::new() };
+        builder
+            .max_depth(Some(1))
+            .build()
+            .flatten()
+            .filter(|e| e.depth() == 1 && e.file_type().is_some_and(|t| t.is_dir()))
+            .map(|e| e.into_path())
+            .collect()
+    }
+
     pub(crate) fn directories_with_names(&self, names: &HashSet<&OsStr>) -> Vec<PathBuf> {
         let matches = parking_lot::Mutex::new(Vec::new());
         for root in self.roots() {
@@ -516,6 +528,77 @@ src/local/
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].path, root.join("src/local/secrets.json"));
         assert!(listed[0].ignored);
+    }
+
+    #[test]
+    fn root_anchored_gitignore_is_honoured_and_does_not_match_nested_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        for f in ["src/a.rs", "build/gen.rs", "build/nested/out.rs", "packages/foo/build/x.rs", "tmp/scratch.rs"] {
+            touch(&root, f);
+        }
+        std::fs::write(
+            root.join(".gitignore"),
+            "# Flutter-style root build output
+/build/
+tmp/
+",
+        )
+        .unwrap();
+        let filter = PathFilter::new(&root, &vec![].into(), &[]);
+        let mut found: Vec<(String, bool)> = filter
+            .walk(&root, &AtomicBool::new(false))
+            .iter()
+            .filter_map(|f| Some((filter.rel(&f.path)?, f.ignored)))
+            .collect();
+        found.sort();
+        // Root-anchored `/build/` ignores only the root `build/` tree. Unanchored
+        // `tmp/` is also filename-only. A nested directory named `build` is kept.
+        assert_eq!(
+            found,
+            [
+                (".gitignore", false),
+                ("build/gen.rs", true),
+                ("build/nested/out.rs", true),
+                ("packages/foo/build/x.rs", false),
+                ("src/a.rs", false),
+                ("tmp/scratch.rs", true),
+            ]
+            .map(|(p, i)| (p.to_owned(), i))
+        );
+        for rel in ["build/gen.rs", "build/nested/out.rs", "packages/foo/build/x.rs", "tmp/scratch.rs", "src/a.rs"] {
+            assert!(!filter.is_excluded(&root.join(rel)), "{rel}");
+        }
+        let mut listed: Vec<(String, bool)> = filter
+            .list_dir(&root.join("build"))
+            .iter()
+            .filter_map(|f| Some((filter.rel(&f.path)?, f.ignored)))
+            .collect();
+        listed.sort();
+        assert_eq!(listed, [("build/gen.rs", true)].map(|(p, i)| (p.to_owned(), i)));
+    }
+
+    #[test]
+    fn root_anchored_exclude_file_is_honoured() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        touch(&root, "src/a.rs");
+        touch(&root, "build/gen.rs");
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(
+            root.join(".git/info/exclude"),
+            "/build/
+",
+        )
+        .unwrap();
+        let filter = PathFilter::new(&root, &vec![].into(), &[]);
+        let mut found: Vec<(String, bool)> = filter
+            .walk(&root, &AtomicBool::new(false))
+            .iter()
+            .filter_map(|f| Some((filter.rel(&f.path)?, f.ignored)))
+            .collect();
+        found.sort();
+        assert_eq!(found, [("build/gen.rs", true), ("src/a.rs", false)].map(|(p, i)| (p.to_owned(), i)));
     }
 
     #[test]
