@@ -531,6 +531,73 @@ fn fingerprint(
     }
 }
 
+/// Watermark of what jdtls last compiled for a launch of `module`: the launch inputs'
+/// fingerprint at build time, kept across restarts. jdtls only learns of file changes
+/// through `didChangeWatchedFiles`, which the watcher sends while the app runs; edits
+/// made while it was closed (another tool, a VCS operation) reach no server, and the
+/// launch's incremental `java/buildWorkspace` then compiles nothing, so old classes
+/// run. A launch detects the changes against the watermark and replays them to jdtls
+/// before building.
+fn jdtls_record_path(root: &Path, cache: &Path, module: &Path) -> Option<PathBuf> {
+    Some(cache.join("java-launch/jdtls").join(module.strip_prefix(root).ok()?.join("build.json")))
+}
+
+/// The changes jdtls missed since its last launch build, plus the fingerprint to
+/// record once the next build succeeds. A `None` baseline records nothing: without
+/// a Maven reactor there is no input set to compare.
+#[derive(Default)]
+pub(super) struct JdtlsMissed {
+    pub baseline: Option<LaunchFingerprint>,
+    pub created: Vec<PathBuf>,
+    pub modified: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
+}
+
+pub(super) fn jdtls_missed_changes(
+    root: &Path,
+    cache: &Path,
+    model: &ide_build::BuildModel,
+    module: &Path,
+    test: bool,
+    local_repo: Option<PathBuf>,
+    cancel: &CancellationToken,
+) -> IdeResult<JdtlsMissed> {
+    let previous: Option<LaunchFingerprint> = jdtls_record_path(root, cache, module)
+        .and_then(|record| fs::read(record).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let baseline = fingerprint(root, model, module, test, &local_repo, cancel)?;
+    let mut missed = JdtlsMissed::default();
+    if let Some(current) = &baseline {
+        if let Some(previous) = &previous {
+            let (created, modified, removed) = current.missed_changes(previous);
+            missed.created = created.iter().map(|rel| root.join(rel)).collect();
+            missed.modified = modified.iter().map(|rel| root.join(rel)).collect();
+            missed.removed = removed.iter().map(|rel| root.join(rel)).collect();
+        } else {
+            // No watermark yet (the first launch after the cache was cleared or this
+            // build installed): what changed while the app was closed is unknowable,
+            // so replay every input file once. jdtls re-reads each and recompiles only
+            // what its build state misses; the record this build writes bounds every
+            // later replay to the exact diff. Deletions stay unnoticed until then.
+            missed.modified = current.in_root_files().iter().map(|rel| root.join(rel)).collect();
+        }
+    }
+    missed.baseline = baseline;
+    Ok(missed)
+}
+
+pub(super) fn write_jdtls_record(
+    root: &Path,
+    cache: &Path,
+    module: &Path,
+    fingerprint: &LaunchFingerprint,
+) -> IdeResult<()> {
+    let Some(record) = jdtls_record_path(root, cache, module) else {
+        return Err(IdeError::internal("launch outside project"));
+    };
+    write_record(&record, fingerprint)
+}
+
 fn write_record(record: &Path, outputs: &impl Serialize) -> IdeResult<()> {
     fs::create_dir_all(record.parent().unwrap())?;
     let mut file = tempfile::NamedTempFile::new_in(record.parent().unwrap())?;

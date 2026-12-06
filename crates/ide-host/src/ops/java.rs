@@ -84,10 +84,11 @@ pub(crate) async fn resolve_launch(
     let build = policy != BuildPolicy::NoBuild;
     let full = policy == BuildPolicy::Rebuild;
     let build_kind = if full { compile::BuildKind::Rebuild } else { compile::BuildKind::Build };
-    let (model, external, mut delegated, is_maven, non_java, served, needs_cleanup) = {
+    let (model, external, mut delegated, is_maven, non_java, served, needs_cleanup, missed) = {
         let scope = scope.clone();
         let launches = launches.clone();
         let module = module.clone();
+        let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             launches.snapshots.lock().initialize();
             let root = &scope.root;
@@ -99,7 +100,23 @@ pub(crate) async fn resolve_launch(
             let delegated =
                 build && delegates_to_external_build(is_maven, policy, non_java, needs_cleanup, prefer_maven);
             let external = non_java || delegated;
-            (std::sync::Arc::new(model), external, delegated, is_maven, non_java, served, needs_cleanup)
+            // jdtls only learns of file changes through didChangeWatchedFiles, which the
+            // watcher sends while the app runs. Edits made while it was closed (another
+            // tool, a VCS operation) reach no server, and the launch's incremental
+            // java/buildWorkspace then compiles nothing, so old classes run. Detect them
+            // against the fingerprint the last launch build recorded, to replay them
+            // below. Only when jdtls itself compiles (debug, or non-served fallback).
+            let missed = if build && !delegated && (debug || !served) {
+                let local_repo = ide_sdk::apply::maven_local_repository(root, &scope.settings);
+                cache::jdtls_missed_changes(root, &scope.cache, &model, &module, test, local_repo, &cancel)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "Cannot compute jdtls missed changes");
+                        cache::JdtlsMissed::default()
+                    })
+            } else {
+                cache::JdtlsMissed::default()
+            };
+            (std::sync::Arc::new(model), external, delegated, is_maven, non_java, served, needs_cleanup, missed)
         })
         .await
         .map_err(|e| IdeError::internal(e.to_string()))?
@@ -168,6 +185,20 @@ pub(crate) async fn resolve_launch(
     if build && !delegated {
         progress("Compiling with the Java language server");
     }
+    // Replay the file changes jdtls missed while the app was closed, so the
+    // incremental build below compiles them instead of running old classes.
+    if !delegated && (!missed.created.is_empty() || !missed.modified.is_empty() || !missed.removed.is_empty()) {
+        // The replay needs a running jdtls: the build below waits for it, but a
+        // server that is not ready yet drops the notification.
+        project.lsp.java_ensure_ready(&module, cancel).await?;
+        tracing::info!(
+            created = missed.created.len(),
+            modified = missed.modified.len(),
+            removed = missed.removed.len(),
+            "Replaying file changes jdtls missed while the app was closed"
+        );
+        project.lsp.watched_files_changed(&missed.created, &missed.modified, &missed.removed, &[]);
+    }
     let mut info = project.lsp.java_launch(&module, test, build && !delegated, full, delegated, cancel).await?;
     if info.errors.iter().any(|e| processor_recreated_a_file(&e.message)) {
         if build && !delegated && is_maven {
@@ -194,6 +225,16 @@ pub(crate) async fn resolve_launch(
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
         let _external_build = external_build;
+        // The build succeeded on these inputs and jdtls compiled them: record the
+        // watermark, so the next launch only replays what changed since.
+        if !delegated
+            && build
+            && info.build == Some(JavaBuildStatus::Succeeded)
+            && let Some(baseline) = &missed.baseline
+            && let Err(e) = cache::write_jdtls_record(&scope.root, &scope.cache, &module, baseline)
+        {
+            tracing::warn!(error = %e, "Cannot record the jdtls launch build watermark");
+        }
         let (root, cache, settings) = (&scope.root, &scope.cache, &scope.settings);
         let on_event = |event: BuildEvent| {
             if let Some(events) = &events {
@@ -990,7 +1031,39 @@ pub async fn java_build_workspace(
     let module = project.root.join(module);
     // HotSwap may cancel the compile (the request id is allocated by the caller).
     let cancel = request.map_or_else(CancellationToken::new, |id| host.begin_request(id));
+    // jdtls only learns of file changes through didChangeWatchedFiles, which the
+    // watcher sends while the app runs. Edits made while it was closed (another
+    // tool, a VCS operation) reach no server, and the incremental build below
+    // compiles nothing, so old classes run. Detect them against the fingerprint
+    // the last build recorded, to replay them to jdtls first.
+    let missed = {
+        let (root, cache, settings, module, cancel) =
+            (project.root.clone(), project.build_cache_dir(), project.settings.effective(), module.clone(), cancel.clone());
+        tokio::task::spawn_blocking(move || -> IdeResult<cache::JdtlsMissed> {
+            let model = load(&root, &cache, &settings);
+            let local_repo = ide_sdk::apply::maven_local_repository(&root, &settings);
+            cache::jdtls_missed_changes(&root, &cache, &model, &module, false, local_repo, &cancel)
+        })
+        .await
+        .map_err(|e| IdeError::internal(e.to_string()))??
+    };
+    if !missed.created.is_empty() || !missed.modified.is_empty() || !missed.removed.is_empty() {
+        project.lsp.java_ensure_ready(&module, &cancel).await?;
+        tracing::info!(
+            created = missed.created.len(),
+            modified = missed.modified.len(),
+            removed = missed.removed.len(),
+            "Replaying file changes jdtls missed while the app was closed"
+        );
+        project.lsp.watched_files_changed(&missed.created, &missed.modified, &missed.removed, &[]);
+    }
     let result = project.lsp.java_build(&module, false, &cancel).await;
+    if matches!(result, Ok(JavaBuildStatus::Succeeded))
+        && let Some(baseline) = &missed.baseline
+        && let Err(e) = cache::write_jdtls_record(&project.root, &project.build_cache_dir(), &module, baseline)
+    {
+        tracing::warn!(error = %e, "Cannot record the jdtls build watermark");
+    }
     if let Some(id) = request {
         host.end_request(id);
     }

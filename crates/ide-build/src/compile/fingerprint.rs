@@ -316,6 +316,47 @@ impl LaunchFingerprint {
         edits.sort();
         edits
     }
+
+    /// The in-project input files, as paths relative to the project: those a replay of
+    /// missed watched-file changes would cover.
+    pub fn in_root_files(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|(rel, stamp)| rel.is_relative() && stamp.is_some())
+            .map(|(rel, _)| rel.clone())
+            .collect()
+    }
+
+    /// File changes from `previous` to `self`, as (created, modified, removed) paths
+    /// relative to the project. A stamp difference is enough: the content hash catches
+    /// edits that preserve length and mtime. `parameters` are ignored — they carry the
+    /// run's environment, which may differ between sessions without any file changing.
+    /// Absolute keys (files outside the project) never appear: no server's watchers
+    /// cover them, so a replayed change for them would be dropped anyway.
+    pub fn missed_changes(&self, previous: &Self) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+        let mut created = Vec::new();
+        let mut modified = Vec::new();
+        let mut removed = Vec::new();
+        let all = previous
+            .files
+            .keys()
+            .chain(self.files.keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        for rel in all {
+            if !rel.is_relative() {
+                continue;
+            }
+            let before = previous.files.get(rel).and_then(Option::as_ref);
+            let now = self.files.get(rel).and_then(Option::as_ref);
+            match (before, now) {
+                (None, Some(_)) => created.push(rel.clone()),
+                (Some(before), Some(now)) if before != now => modified.push(rel.clone()),
+                (Some(_), None) => removed.push(rel.clone()),
+                _ => {}
+            }
+        }
+        (created, modified, removed)
+    }
 }
 
 #[cfg(test)]

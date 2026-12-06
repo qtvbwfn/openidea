@@ -1143,6 +1143,13 @@ impl LspManager {
         Ok(guard)
     }
 
+    /// Starts the jdtls serving `path` and waits until it is ready, so notifications
+    /// sent before a build (a replay of the file changes it missed while the app was
+    /// closed) reach a server that can act on them.
+    pub async fn java_ensure_ready(&self, path: &Path, cancel: &CancellationToken) -> IdeResult<()> {
+        self.jdtls(path, cancel).await.map(|_| ())
+    }
+
     /// Incremental build of the jdtls workspace (`java/buildWorkspace`), so
     /// class files are up to date before a launch.
     /// `full` asks jdtls for a clean build (`java/buildWorkspace(true)`, IDEA's Rebuild).
