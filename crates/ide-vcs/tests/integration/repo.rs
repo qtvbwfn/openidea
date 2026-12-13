@@ -714,6 +714,45 @@ fn a_staged_rename_keeps_the_history_of_its_committed_name() {
     assert!(repo.blame(&added, None, None, utf8).unwrap().iter().all(|l| l.author == "Not Committed Yet"));
 }
 
+/// On a case-insensitive worktree the IDE may name a file otherwise than the index does. The
+/// lines' origin then gives Git's spelling, which the file's commits know it by: history may hold
+/// another file under the IDE's spelling.
+#[test]
+fn blame_gives_the_origin_in_gits_spelling_when_the_path_is_spelt_otherwise() {
+    let fx = Fixture::new();
+    fx.write("Name.txt", "one\ntwo\n");
+    let first = fx.commit_all("first");
+    fx.git(&["config", "core.ignorecase", "true"]);
+    let repo = fx.repo();
+    let utf8 = encoding_rs::UTF_8;
+    let blamed: Vec<_> = repo
+        .blame(&fx.path("name.txt"), None, None, utf8)
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.commit, l.origin_path))
+        .collect();
+    let named = Some(ide_core::IpcPath(fx.path("Name.txt")));
+    assert_eq!(blamed, [(first.clone(), named.clone()), (first, named.clone())]);
+    let relative = repo.blame(Path::new("name.txt"), None, None, utf8).unwrap();
+    assert_eq!(relative.into_iter().map(|l| l.origin_path).collect::<Vec<_>>(), [named.clone(), named]);
+    let blamed: Vec<_> =
+        repo.blame(&fx.path("Name.txt"), None, None, utf8).unwrap().into_iter().map(|l| l.origin_path).collect();
+    assert_eq!(blamed, [None, None], "no origin when the path is spelt as Git spells it");
+}
+
+/// A backslash is part of a POSIX file name, not a separator: `a\b.txt` is not `a/b.txt`.
+#[cfg(not(windows))]
+#[test]
+fn blame_reads_a_backslash_in_a_file_name_as_part_of_it() {
+    let fx = Fixture::new();
+    fx.write("a/b.txt", "other\n");
+    fx.write("a\\b.txt", "one\n");
+    fx.commit_all("first");
+    let repo = fx.repo();
+    let blamed = repo.blame(&fx.path("a\\b.txt"), None, None, encoding_rs::UTF_8).unwrap();
+    assert_eq!(blamed.into_iter().map(|l| l.origin_path).collect::<Vec<_>>(), [None]);
+}
+
 #[test]
 fn log_filters_pagination_and_refs() {
     let fx = Fixture::new();
@@ -3603,13 +3642,24 @@ fn status_paths_reads_only_the_named_paths() {
     // The dirty-scope refresh: a watcher batch names a few paths, and git's pathspec
     // filtering keeps the answer proportional to the batch instead of the whole tree.
     let fx = Fixture::new();
+    fx.git(&["config", "core.checkStat", "minimal"]);
+    fx.git(&["config", "core.trustctime", "false"]);
+    let same_tick = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let set_mtime =
+        |path| std::fs::File::options().write(true).open(fx.path(path)).unwrap().set_modified(same_tick).unwrap();
     fx.write("a.txt", "a\n");
     fx.write("b.txt", "a\n");
     fx.write("dir/c.txt", "a\n");
+    for path in ["a.txt", "b.txt", "dir/c.txt"] {
+        set_mtime(path);
+    }
     fx.commit_all("base");
-    fx.write("a.txt", "b\n");
-    fx.write("b.txt", "b\n");
-    fx.write("dir/c.txt", "b\n");
+    // Same-size edits on the index's clock tick still need content checks on later batches.
+    for path in ["a.txt", "b.txt", "dir/c.txt"] {
+        fx.write(path, "b\n");
+        set_mtime(path);
+    }
+    set_mtime(".git/index");
     fx.write("new.txt", "n\n");
     let repo = fx.repo();
     repo.set_ignored_names(ide_core::settings::Settings::default().ignored_names());
@@ -3627,6 +3677,7 @@ fn status_paths_reads_only_the_named_paths() {
     // needs `/` whatever the platform's separator is.
     let nested = repo.status_paths(&[fx.path("dir").join("c.txt")]).unwrap();
     assert_eq!(nested.iter().map(|s| s.rel_path.as_str()).collect::<Vec<_>>(), ["dir/c.txt"]);
+    assert_eq!(std::fs::metadata(fx.path(".git/index")).unwrap().modified().unwrap(), same_tick);
 
     // The repository root itself names everything, not a path called "".
     assert_eq!(repo.status_paths(&[fx.path("")]).unwrap().len(), 4);

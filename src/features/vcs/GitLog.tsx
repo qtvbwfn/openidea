@@ -21,7 +21,8 @@ import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { LocalChangesView, StashContent, tabItems, useStashTabCounts } from "./CommitView";
 import styles from "./GitLog.module.css";
 import { WorktreesPanel } from "./WorktreesPanel";
-import { SvnIncomingPanel, SvnWorkingCopiesPanel } from "./svnPanels";
+import { SvnIncomingPanel } from "./svnIncoming";
+import { SvnWorkingCopiesPanel } from "./svnWorkingCopies";
 import { closeSvnUpdate, isSvnUpdateTab, SvnUpdateInfo, useSvnUpdates } from "./svnUpdateInfo";
 
 /** Closes a Subversion update's Update Info tab, showing the Log if it was shown. */
@@ -169,6 +170,7 @@ export function LogView() {
   const shown = useGitLog((s) => s.shownLog);
   const active = !scope || scope === shown;
   const version = useVcs((s) => s.version);
+  const refsVersion = useVcs((s) => s.refsVersion);
   const commits = useGitLog((s) => s.commits);
   const selection = useGitLog((s) => s.selection);
   const root = useVcs((s) => s.root);
@@ -226,7 +228,7 @@ export function LogView() {
     return () => {
       live = false;
     };
-  }, [repo, version, readOnly, scope]);
+  }, [repo, refsVersion, readOnly, scope]);
   useEffect(() => {
     if (!readOnly) return;
     let live = true;

@@ -7,6 +7,7 @@
  * like IDEA's library sources. Archives (the JDK's `src.zip`, jars, Zig
  * package tarballs) are browsed through the backend's `<archive>!/<entry>` paths.
  */
+import { tx } from "@/platform/i18n";
 import { Channel } from "@tauri-apps/api/core";
 import { commands, type LibraryGroup, type LibrarySourceOrigin, type RequestId } from "@/bindings";
 import { mergeLibraryGroups } from "@/platform/libraries";
@@ -79,7 +80,7 @@ const GROUP_ICONS: Record<string, string> = {
   cargo: "file-cargo",
   go: "file-go",
   goModules: "file-gomod",
-  maven: "maven-project",
+  maven: "folder-library",
   gradle: "file-gradle",
   classpath: "file-java",
   ruby: "file-ruby",
@@ -189,7 +190,7 @@ export function librariesRoot(groups: readonly LibraryGroup[]): ProjectViewRootC
   if (!groups.length) return null;
   return {
     id: "externalLibraries",
-    label: EXTERNAL_LIBRARIES_LABEL,
+    label: tx(EXTERNAL_LIBRARIES_LABEL),
     icon: "library",
     // After the project, before Scratches and Consoles (IDEA's order).
     order: 5,
@@ -225,7 +226,7 @@ export function goModuleRoot(groups: readonly LibraryGroup[], path: string, vers
 
 const goModules = (groups: readonly LibraryGroup[]) => JSON.stringify(groups.filter((g) => g.kind === "goModules"));
 
-/** Settings that change which SDKs the project uses. */
+/** Settings that change which SDKs the project uses, or (`files`) which folders are searched for libraries. */
 const sdkKey = (s: ReturnType<typeof useProject.getState>) => {
   const l = s.settings?.languages;
   return JSON.stringify([
@@ -244,6 +245,8 @@ const sdkKey = (s: ReturnType<typeof useProject.getState>) => {
     l?.zig?.zig,
     s.settings?.projectStructure?.libraries,
     s.settings?.projectStructure?.sourceRoots,
+    s.settings?.files?.exclude,
+    s.settings?.files?.ignoredNames,
   ]);
 };
 

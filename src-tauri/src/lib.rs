@@ -7,13 +7,12 @@
 #![recursion_limit = "1024"]
 
 mod application_focus;
-#[cfg(target_os = "macos")]
-mod background_tab;
 mod built_in_server;
 mod cli;
 mod commands;
 #[cfg(debug_assertions)]
 mod dev;
+mod dictation;
 mod events;
 mod jump_list;
 #[cfg(any(target_os = "linux", test))]
@@ -24,6 +23,7 @@ mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
+mod mobile;
 #[cfg(target_os = "macos")]
 mod page_swipe;
 pub mod paths;
@@ -99,6 +99,9 @@ pub fn run() {
     ide_workspace::process::mark_start();
     #[cfg(windows)]
     windows_error_mode::quiet_error_dialogs();
+    if std::env::args().nth(1).as_deref() == Some(ide_mcp::SWARM_STDIO_FLAG) {
+        std::process::exit(ide_mcp::stdio::run_swarm());
+    }
     let context = tauri::generate_context!();
     #[cfg(debug_assertions)]
     let context = dev::configure(context);
@@ -271,6 +274,7 @@ pub fn run() {
         let menu_state = menu::MenuState::default();
         menu::install(app.handle(), &menu_state, &state.recent.list());
         app.manage(state);
+        mobile::start_if_paired(app.handle());
         {
             let state = app.state::<AppState>();
             state.host.mcp.apply(&state.host);
@@ -304,6 +308,9 @@ pub fn run() {
     })
     .on_window_event(|window, event| match event {
         tauri::WindowEvent::CloseRequested { .. } => {
+            // Close and exit paths are logged: a window that closes on its own is otherwise silent.
+            let quitting = window.try_state::<WindowsState>().is_some_and(|w| w.quitting());
+            tracing::info!(window = window.label(), quitting, "window close requested");
             // A dead web engine never answers the page's close handler: close the window here.
             #[cfg(windows)]
             if windows_webview_recovery::browser_failed(window.app_handle()) {
@@ -312,12 +319,6 @@ pub fn run() {
             }
             #[cfg(target_os = "linux")]
             linux_window_state::save_before_close(window.app_handle());
-            // A background tab's detached page is suspended: it would never answer the close, and a
-            // prompt it shows would stay off screen while the rest of the group closes around it.
-            #[cfg(target_os = "macos")]
-            if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
-                macos::attach(&webview);
-            }
             if let Some(w) = window.try_state::<WindowsState>() {
                 w.close_requested(window.label());
             }
@@ -354,10 +355,10 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 page_swipe::forget(window.label());
-                macos::forget_background(window.label());
                 titlebar::forget(window);
             }
             if windows::auxiliary_parent(window.label()).is_none() {
+                tracing::info!(window = window.label(), "project window closed");
                 window_groups::destroyed(window.app_handle(), window.label());
                 windows::close_auxiliary_windows(window.app_handle(), window.label());
                 if let Some(state) = window.try_state::<AppState>() {
@@ -418,10 +419,14 @@ pub fn run() {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = &early_opens;
+        if let tauri::RunEvent::ExitRequested { code, .. } = &event {
+            tracing::info!(?code, "exit requested");
+        }
         if let tauri::RunEvent::Exit = event {
             #[cfg(target_os = "macos")]
             windows::flush_auxiliary_geometry(app);
             let restart = app.try_state::<WindowsState>().is_some_and(|w| w.restart_requested());
+            tracing::info!(restart, "exiting");
             if let Some(state) = app.try_state::<AppState>() {
                 let reason = if restart {
                     ide_agent::AgentShutdownReason::Restart
@@ -434,6 +439,7 @@ pub fn run() {
                 state.host.clear_workspace_edit_history_on_exit();
                 state.host.shutdown_notebooks_on_exit_with(reason);
             }
+            logging::flush_before_exit();
             // Cleanup must finish before update/restart replaces this process.
             if restart {
                 #[cfg(target_os = "macos")]
@@ -540,6 +546,7 @@ fn run_headless_scheduler(identifier: &str) -> i32 {
     logging::init(paths::log_dir(&resolved.layout, identifier).as_deref());
     let cache_root = paths::login_cache_root(&resolved.layout, &resolved.locations, identifier);
     let _ = ide_host::shell_env::inherit_login_shell_path(&cache_root);
+    ide_core::process::raise_open_file_limit();
     let Ok(config_dir) = ide_host::data_dirs::config_dir(identifier) else { return 1 };
     let Ok(data_dir) = ide_host::data_dirs::data_dir(identifier) else { return 1 };
     let Ok(local_data_dir) = ide_host::data_dirs::startup_local_data_dir(identifier) else { return 1 };

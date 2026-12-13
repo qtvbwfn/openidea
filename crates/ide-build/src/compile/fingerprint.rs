@@ -337,11 +337,7 @@ impl LaunchFingerprint {
         let mut created = Vec::new();
         let mut modified = Vec::new();
         let mut removed = Vec::new();
-        let all = previous
-            .files
-            .keys()
-            .chain(self.files.keys())
-            .collect::<std::collections::BTreeSet<_>>();
+        let all = previous.files.keys().chain(self.files.keys()).collect::<std::collections::BTreeSet<_>>();
         for rel in all {
             if !rel.is_relative() {
                 continue;

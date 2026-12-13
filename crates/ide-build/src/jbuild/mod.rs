@@ -22,7 +22,7 @@ mod incremental;
 mod javac;
 mod model;
 
-pub use classfile::{ClassFile, class_file_name};
+pub use classfile::{ClassFile, ConstantValue, class_file_name, constant_fields};
 pub use javac::{JavacPool, Reply, ServerKey};
 
 use incremental::{ClassRecord, SetStamp, SetState};
@@ -39,8 +39,8 @@ use ide_core::{CancellationToken, IdeError, IdeResult, Pos, Range, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn subdir(root: &Path, rel: &str) -> PathBuf {
     root.join(rel).components().collect()
@@ -56,7 +56,7 @@ fn maven_project_selection<'a>(projects: impl Iterator<Item = &'a ProjectModel>)
     selection.join(",")
 }
 
-/// The resident part of the build: javac servers and one lock per reactor.
+/// The resident part of the build: javac servers and workspace and reactor build locks.
 #[derive(Default)]
 pub struct JavaBuildService {
     pub servers: JavacPool,
@@ -89,7 +89,12 @@ impl JavaBuildService {
             options: set.options.clone(),
             libraries: set.libraries.iter().map(|e| (e.clone(), file_stamp(e))).collect(),
             reactor,
-            processor_path: set.processor_path.iter().map(|p| (p.clone(), file_stamp(p))).collect(),
+            processor_path: set
+                .processor_path
+                .iter()
+                .chain(&set.processor_states)
+                .map(|p| (p.clone(), file_stamp(p)))
+                .collect(),
             java_home: set.java_home.clone(),
         };
 
@@ -140,7 +145,16 @@ impl JavaBuildService {
                             changed.insert(src.clone());
                         }
                         Some(src) if removed.contains(src) => {}
-                        _ => {
+                        Some(src) => match previous.generated_origins.get(src) {
+                            Some(origin) if source_stamps.contains_key(origin) => {
+                                changed.insert(origin.clone());
+                            }
+                            _ => {
+                                from_scratch = true;
+                                break;
+                            }
+                        },
+                        None => {
                             from_scratch = true;
                             break;
                         }
@@ -149,12 +163,24 @@ impl JavaBuildService {
             }
         }
         if !from_scratch && changed.is_empty() && removed.is_empty() && upstream_changed.is_empty() {
-            return Ok(IncrementalOutcome { failed: false, compiled_files: 0, outputs_changed: false });
+            return Ok(IncrementalOutcome {
+                failed: false,
+                compiled_files: 0,
+                outputs_changed: false,
+                ..Default::default()
+            });
         }
-        // Processors that aggregate (or name no originating source) can't be followed class by class.
+        // Aggregating processors: any file they wrote without an origin (a generated source, a
+        // class, or a resource such as `META-INF/services` or configuration metadata, which they
+        // rewrite from the sources of the compilation alone) can't be followed class by class,
+        // unless the processor merges its previous output itself.
         let has_changes = !changed.is_empty() || !removed.is_empty() || !upstream_changed.is_empty();
-        let from_scratch =
-            from_scratch || ((!previous.generated.is_empty() || !previous.unowned.is_empty()) && has_changes);
+        let unattributed = previous
+            .generated
+            .iter()
+            .any(|g| !previous.generated_origins.contains_key(g) && !merges_previous_output(g))
+            || previous.unowned.iter().any(|path| !merges_previous_output(path));
+        let from_scratch = from_scratch || (unattributed && has_changes);
 
         let mut state = SetState {
             stamp,
@@ -163,15 +189,38 @@ impl JavaBuildService {
             upstream,
             classes: previous.classes,
             changes: previous.changes,
+            generated: previous.generated.clone(),
+            generated_origins: previous.generated_origins.clone(),
+            unowned: previous.unowned.clone(),
             ..Default::default()
         };
         let mut api_changed = BTreeSet::new();
         let mut constants_changed = false;
+        // A removed source takes the generated sources it produced with it.
+        let mut removed_sources = removed.clone();
+        for (generated, origin) in &state.generated_origins {
+            if removed.contains(origin) {
+                removed_sources.insert(generated.clone());
+            }
+        }
+        if !removed_sources.is_empty() {
+            let removed_generated: Vec<PathBuf> = state
+                .generated_origins
+                .iter()
+                .filter(|(_, origin)| removed.contains(*origin))
+                .map(|(generated, _)| generated.clone())
+                .collect();
+            for file in &removed_generated {
+                let _ = std::fs::remove_file(file);
+                state.generated_origins.remove(file);
+            }
+            state.generated.retain(|g| !removed_generated.contains(g));
+        }
         // Classes of removed sources go first, and count as changed.
         let gone: Vec<String> = state
             .classes
             .iter()
-            .filter(|(_, r)| r.source.as_ref().is_some_and(|s| removed.contains(s)))
+            .filter(|(_, r)| r.source.as_ref().is_some_and(|s| removed_sources.contains(s)))
             .map(|(n, _)| n.clone())
             .collect();
         let gone_empty = gone.is_empty();
@@ -187,18 +236,31 @@ impl JavaBuildService {
                 let _ = std::fs::remove_file(file);
             }
             let _ = std::fs::remove_dir_all(&set.generated_dir);
-            state.classes.retain(|_, r| r.source.is_some());
+            state.generated.clear();
+            state.generated_origins.clear();
+            state.unowned.clear();
+            state.classes.retain(|_, r| r.source.as_ref().is_some_and(|s| source_stamps.contains_key(s)));
             source_stamps.keys().cloned().collect()
         } else {
             let affected =
                 incremental::with_subclasses(&state.classes, &upstream_changed.union(&api_changed).cloned().collect());
-            changed.iter().cloned().chain(incremental::dependent_sources(&state.classes, &affected)).collect()
+            let dependents = incremental::dependent_sources(&state.classes, &affected);
+            changed
+                .iter()
+                .cloned()
+                .chain(
+                    dependents
+                        .into_iter()
+                        .filter_map(|source| compile_source(source, &state.generated_origins, &source_stamps)),
+                )
+                .collect()
         };
         std::fs::create_dir_all(&set.output)?;
         std::fs::create_dir_all(&set.generated_dir)?;
 
         let total = source_stamps.len();
         let mut compiled: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut written_classes: Vec<PathBuf> = Vec::new();
         let mut server = None;
         loop {
             if cancel.is_cancelled() {
@@ -213,16 +275,28 @@ impl JavaBuildService {
                 break;
             }
             // The classes the batch replaces: their files go first, so nothing stale is left.
+            // A generated source's classes go with the source that regenerates it.
+            let generated_of_batch: Vec<PathBuf> = state
+                .generated_origins
+                .iter()
+                .filter(|(_, origin)| batch.contains(*origin))
+                .map(|(generated, _)| generated.clone())
+                .collect();
             let replaced: BTreeMap<String, ClassRecord> = state
                 .classes
                 .iter()
-                .filter(|(_, r)| r.source.as_ref().is_some_and(|s| batch.contains(s)))
+                .filter(|(_, r)| r.source.as_ref().is_some_and(|s| batch.contains(s) || generated_of_batch.contains(s)))
                 .map(|(n, r)| (n.clone(), r.clone()))
                 .collect();
             for (name, record) in &replaced {
                 let _ = std::fs::remove_file(&record.file);
                 state.classes.remove(name);
             }
+            for generated in &generated_of_batch {
+                let _ = std::fs::remove_file(generated);
+                state.generated_origins.remove(generated);
+            }
+            state.generated.retain(|g| !generated_of_batch.contains(g));
             let files: Vec<PathBuf> = batch.iter().cloned().collect();
             let noun = if total == 1 { "file" } else { "files" };
             let count = if files.len() == total {
@@ -239,11 +313,12 @@ impl JavaBuildService {
                 server = Some(self.servers.server(set.jar, &key)?);
             }
             let mut written: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+            let mut generated_now: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
             let result =
                 server.as_ref().expect("started").compile(&set.options, &files, set.encoding, cancel, |reply| {
                     match reply {
                         Reply::Output { path, source } => written.push((path.clone(), source.clone())),
-                        Reply::Generated { path, .. } => state.generated.push(path.clone()),
+                        Reply::Generated { path, source } => generated_now.push((path.clone(), source.clone())),
                         Reply::OutputText { text } => {
                             on_event(BuildEvent::Output { text: text.clone(), stderr: false })
                         }
@@ -276,17 +351,56 @@ impl JavaBuildService {
                     failed: true,
                     compiled_files: compiled.len(),
                     outputs_changed: false,
+                    ..Default::default()
                 });
             }
+            written_classes.extend(
+                written
+                    .iter()
+                    .filter(|(path, _)| path.extension().is_some_and(|e| e == "class"))
+                    .map(|(path, _)| path.clone()),
+            );
             // javac names sources as they were passed; other spellings are matched canonically,
             // and classes of sources outside the set (processors' output) are unowned.
             let canonical: HashMap<PathBuf, &PathBuf> =
                 batch.iter().filter_map(|s| Some((dunce::canonicalize(s).ok()?, s))).collect();
+            let own_real = |source: &Path| -> Option<PathBuf> {
+                if source_stamps.contains_key(source) {
+                    return Some(source.to_path_buf());
+                }
+                canonical.get(&dunce::canonicalize(source).ok()?).map(|s| (*s).clone())
+            };
+            // Generated sources javac names an originating source for (JDK 18+) are tracked as
+            // their own source, so a change to their API reaches the sources that use them; the
+            // origin source regenerates them when it compiles.
+            let mut origins = std::mem::take(&mut state.generated_origins);
+            for (generated, source) in &generated_now {
+                state.generated.push(generated.clone());
+                if let Some(source) = source {
+                    origins.insert(generated.clone(), source.clone());
+                }
+            }
+            for (generated, _) in &generated_now {
+                if let Some(origin) = resolve_generated(generated, &origins, &own_real) {
+                    origins.insert(generated.clone(), origin);
+                } else {
+                    origins.remove(generated);
+                }
+            }
+            state.generated_origins = origins;
+            // javac may name a generated source it compiles in another spelling than the one the
+            // processor created it under (on Windows, a short 8.3 or differently cased path).
+            let generated_canonical: HashMap<PathBuf, &PathBuf> =
+                state.generated_origins.keys().filter_map(|g| Some((dunce::canonicalize(g).ok()?, g))).collect();
             let own = |source: PathBuf| -> Option<PathBuf> {
-                if source_stamps.contains_key(&source) {
+                if let Some(real) = own_real(&source) {
+                    return Some(real);
+                }
+                // A generated source whose origin javac named.
+                if state.generated_origins.contains_key(&source) {
                     return Some(source);
                 }
-                canonical.get(&dunce::canonicalize(&source).ok()?).map(|s| (*s).clone())
+                generated_canonical.get(&dunce::canonicalize(&source).ok()?).map(|g| (*g).clone())
             };
             let mut fresh = BTreeMap::new();
             for (path, source) in written {
@@ -315,9 +429,27 @@ impl JavaBuildService {
             }
             let affected =
                 incremental::with_subclasses(&state.classes, &round.api.union(&upstream_changed).cloned().collect());
-            to_compile.extend(incremental::dependent_sources(&state.classes, &affected));
-            to_compile.extend(incremental::shadowed_sources(&state.classes, &round.added));
+            let dependents = incremental::dependent_sources(&state.classes, &affected);
+            to_compile.extend(
+                dependents
+                    .into_iter()
+                    .filter_map(|source| compile_source(source, &state.generated_origins, &source_stamps)),
+            );
+            let shadowed = incremental::shadowed_sources(&state.classes, &round.added);
+            to_compile.extend(
+                shadowed
+                    .into_iter()
+                    .filter_map(|source| compile_source(source, &state.generated_origins, &source_stamps)),
+            );
         }
+        state.generated.sort();
+        state.generated.dedup();
+        state.unowned.sort();
+        state.unowned.dedup();
+        // A class javac now attributes to a generated source is tracked in `classes`, not as an
+        // unowned output, even when an earlier build recorded it as one.
+        let class_files: BTreeSet<PathBuf> = state.classes.values().map(|r| r.file.clone()).collect();
+        state.unowned.retain(|path| !class_files.contains(path));
         state.success = true;
         if !compiled.is_empty() || !api_changed.is_empty() {
             let changed =
@@ -325,10 +457,14 @@ impl JavaBuildService {
             state.log(now_generation(), changed, !had_state || constants_changed);
         }
         model::write_json(&set.state_file, &state)?;
+        written_classes.sort();
+        written_classes.dedup();
+        written_classes.retain(|path| path.is_file());
         Ok(IncrementalOutcome {
             failed: false,
             compiled_files: compiled.len(),
             outputs_changed: !compiled.is_empty() || !gone_empty,
+            written_classes,
         })
     }
 }
@@ -345,6 +481,9 @@ pub struct IncrementalSet<'a> {
     /// Upstream `(output_dir, state_file)` pairs this set compiles against.
     pub upstream_states: Vec<(PathBuf, PathBuf)>,
     pub processor_path: Vec<PathBuf>,
+    /// The compile states of the processor path's reactor outputs, which have no stamp of
+    /// their own: a processor compiled again compiles this set from scratch.
+    pub processor_states: Vec<PathBuf>,
     pub java_home: PathBuf,
     pub jvm_args: Vec<String>,
     pub encoding: Option<&'a str>,
@@ -361,6 +500,8 @@ pub struct IncrementalOutcome {
     pub failed: bool,
     pub compiled_files: usize,
     pub outputs_changed: bool,
+    /// The class files javac wrote in this build: what a hot swap reloads.
+    pub written_classes: Vec<PathBuf>,
 }
 
 /// One build of the IDE's Java build service.
@@ -434,7 +575,8 @@ struct SetBuild<'a> {
     dir: &'a Path,
     project: &'a ProjectModel,
     test: bool,
-    outputs: &'a HashMap<PathBuf, (String, bool)>,
+    /// Output folders of the projects built here, with their compile state.
+    outputs: &'a HashMap<PathBuf, PathBuf>,
     /// Sources to compile even unchanged (Recompile).
     force: &'a BTreeSet<PathBuf>,
 }
@@ -447,6 +589,9 @@ pub struct LaunchOutputs {
     /// Why the build failed; the class folders keep the last successful classes.
     pub failure: Option<String>,
     pub messages: Vec<BuildMessage>,
+    /// The class files javac wrote in this build, dependencies included: a hot swap reloads
+    /// exactly these instead of scanning the output folders for changes.
+    pub written_classes: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -622,6 +767,13 @@ fn is_debug_option(arg: &str) -> bool {
     arg == "-g" || arg.starts_with("-g:")
 }
 
+/// A javac launcher option (`-J-Xmx2g`, `-J-Duser.language=en_us`): the `javac` executable
+/// consumes it before the compiler sees the option, and the in-process compiler rejects it as
+/// an invalid flag. Maven drops it when it doesn't fork, so a POM with one still builds (#9560).
+fn is_launcher_option(arg: &str) -> bool {
+    arg.starts_with("-J")
+}
+
 /// The JDK feature version of `release` / `source` (`1.8` → 8).
 fn feature(version: &str) -> Option<u32> {
     let v = version.trim();
@@ -654,6 +806,8 @@ fn javac_options(set: &SourceSet, classpath: &[PathBuf], generated: &Path, jdk_m
     }
     if let Some(proc) = c.proc.as_deref().filter(|p| !p.is_empty()) {
         args.push(format!("-proc:{proc}"));
+    } else if jdk_major.is_some_and(|m| m >= 23) && c.processor_path.as_ref().is_none_or(|path| !path.is_empty()) {
+        args.push("-proc:full".into());
     }
     args.push("-g".into());
     if c.parameters == Some(true) {
@@ -685,7 +839,7 @@ fn javac_options(set: &SourceSet, classpath: &[PathBuf], generated: &Path, jdk_m
     }
     for (key, value) in &c.compiler_arguments {
         let key = if key.starts_with('-') { key.clone() } else { format!("-{key}") };
-        if is_debug_option(&key) {
+        if is_debug_option(&key) || is_launcher_option(&key) {
             continue;
         }
         args.push(key);
@@ -694,10 +848,56 @@ fn javac_options(set: &SourceSet, classpath: &[PathBuf], generated: &Path, jdk_m
         }
     }
     if let Some(argument) = &c.compiler_argument {
-        args.extend(argument.split_whitespace().filter(|a| !is_debug_option(a)).map(str::to_owned));
+        args.extend(
+            argument.split_whitespace().filter(|a| !is_debug_option(a) && !is_launcher_option(a)).map(str::to_owned),
+        );
     }
-    args.extend(c.compiler_args.iter().filter(|a| !a.is_empty() && !is_debug_option(a)).cloned());
+    args.extend(
+        c.compiler_args.iter().filter(|a| !a.is_empty() && !is_debug_option(a) && !is_launcher_option(a)).cloned(),
+    );
     args
+}
+
+/// The source javac must compile for `source`: itself when it is a source of the set, or the
+/// Outputs whose processor reads its previous version back and keeps the entries of sources the
+/// compilation doesn't include, so an incremental compilation updates them correctly. Spring
+/// Boot's configuration processor does this for its metadata (`MetadataStore` reads the file from
+/// the class output; `MetadataCollector` keeps the items of types that weren't recompiled).
+fn merges_previous_output(path: &Path) -> bool {
+    path.ends_with("META-INF/spring-configuration-metadata.json")
+}
+
+/// source javac named as the origin of a generated source, following chained processors.
+fn compile_source(
+    source: PathBuf,
+    origins: &BTreeMap<PathBuf, PathBuf>,
+    sources: &BTreeMap<PathBuf, FileStamp>,
+) -> Option<PathBuf> {
+    let mut source = source;
+    for _ in 0..8 {
+        if sources.contains_key(&source) {
+            return Some(source);
+        }
+        source = origins.get(&source)?.clone();
+    }
+    None
+}
+
+/// The real source `generated` traces back to through `origins`; `None` when javac named no
+/// origin for it (a processor that aggregates, or a JDK that reports no originating file).
+fn resolve_generated(
+    generated: &Path,
+    origins: &BTreeMap<PathBuf, PathBuf>,
+    own_real: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut at = generated.to_path_buf();
+    for _ in 0..8 {
+        if let Some(real) = own_real(&at) {
+            return Some(real);
+        }
+        at = origins.get(&at)?.clone();
+    }
+    None
 }
 
 /// `.mvn/jvm.config` of the reactor: the options Maven's JVM (and so its in-process javac) runs with.
@@ -775,6 +975,25 @@ pub enum Target<'p> {
     File(&'p Path),
 }
 
+fn module_reactor<'a>(root: &Path, model: &'a BuildModel, module: &Path) -> Option<Reactor<'a>> {
+    let rel = module.strip_prefix(root).unwrap_or(module).to_string_lossy().replace('\\', "/");
+    if let Some(m) = &model.maven
+        && let Some(top) = maven_reactor_dir(m, &rel)
+    {
+        return Some(Reactor::Maven(top));
+    }
+    model.gradle_for_module(root, module).map(Reactor::Gradle)
+}
+
+/// The module's production output in the IDE build, separate from dependency and test outputs.
+pub fn recorded_main_output(root: &Path, cache: &Path, model: &BuildModel, module: &Path) -> Option<PathBuf> {
+    let top = module_reactor(root, model, module)?;
+    let dir = model::reactor_dir(cache, &top.key());
+    let reactor = model::read_model(&dir.join("model.json")).ok()?;
+    let project = reactor.projects.into_iter().find(|p| p.dir == module)?;
+    Some(project.main.output)
+}
+
 impl JavaBuild<'_> {
     /// Builds what the launch of `module` runs (its main or test classes and the reactor
     /// projects they depend on) and returns the classpath to run it with.
@@ -791,18 +1010,11 @@ impl JavaBuild<'_> {
 
     /// The Maven reactor or Gradle build of the module holding `path`, and the module's folder.
     fn reactor_and_module(&self, path: &Path) -> Option<(Reactor<'_>, PathBuf)> {
-        let rel = |dir: &Path| dir.strip_prefix(self.root).unwrap_or(dir).to_string_lossy().replace('\\', "/");
         // The deepest project folder holding it, of either build tool.
         let maven = self.model.maven.iter().flat_map(|m| m.projects.iter().map(|p| subdir(self.root, &p.dir)));
         let gradle = self.model.gradle.iter().flat_map(|g| g.projects.iter().map(|p| subdir(self.root, &p.dir)));
         let dir = maven.chain(gradle).filter(|dir| path.starts_with(dir)).max_by_key(|dir| dir.components().count())?;
-        if let Some(m) = &self.model.maven
-            && let Some(top) = maven_reactor_dir(m, &rel(&dir))
-        {
-            return Some((Reactor::Maven(top), dir));
-        }
-        let g = self.model.gradle_for_module(self.root, &dir)?;
-        Some((Reactor::Gradle(g), dir))
+        Some((module_reactor(self.root, self.model, &dir)?, dir))
     }
 
     fn reactor_of(&self, module: &Path) -> Option<Reactor<'_>> {
@@ -826,6 +1038,46 @@ impl JavaBuild<'_> {
         kind: BuildKind,
         cancel: &CancellationToken,
         on_event: &(dyn Fn(BuildEvent) + Sync),
+    ) -> IdeResult<Built> {
+        // Recursive builds can take reactor locks in either order. Enter a linked workspace
+        // once at the outer build so concurrent launches cannot hold opposing reactor locks.
+        let workspace = self
+            .model
+            .maven
+            .as_ref()
+            .filter(|m| {
+                let mut reactors = m.projects.iter().filter(|p| !p.aggregated);
+                reactors.next().is_some() && (reactors.next().is_some() || !self.model.gradle.is_empty())
+            })
+            .map(|_| self.service.lock(self.cache));
+        let _workspace = if let Some(workspace) = &workspace {
+            Some(loop {
+                if cancel.is_cancelled() {
+                    return Err(IdeError::cancelled());
+                }
+                match workspace.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(TryLockError::Poisoned(_)) => {
+                        return Err(IdeError::internal("Java workspace build lock was poisoned"));
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        self.build_in(target, kind, cancel, on_event, &mut Nesting::default())
+    }
+
+    /// [`Self::build`] from inside the builds of the reactors in `nest.building`, which wait for
+    /// this one.
+    fn build_in(
+        &self,
+        target: Target,
+        kind: BuildKind,
+        cancel: &CancellationToken,
+        on_event: &(dyn Fn(BuildEvent) + Sync),
+        nest: &mut Nesting,
     ) -> IdeResult<Built> {
         let rel = |path: &Path| path.strip_prefix(self.root).unwrap_or(path).to_string_lossy().replace('\\', "/");
         let (tops, title) = match target {
@@ -860,76 +1112,138 @@ impl JavaBuild<'_> {
         };
         let mut messages = Vec::new();
         let mut class_path = Vec::new();
+        let mut written_classes = Vec::new();
+        let mut upstream_failure = None;
+        let info = |text: String| BuildMessage { severity: Severity::Info, text, path: None, range: None, code: None };
         for top in tops {
+            // The other reactors are prepared first: this one resolves their linked projects from
+            // what their prepare runs gave (#9365).
+            // The reactors whose prepare run failed, with why. The ones waiting for this build were
+            // prepared before it, and are offered as they were.
+            let mut skip: HashMap<String, String> = HashMap::new();
+            if matches!(top, Reactor::Maven(_)) {
+                let others = self.other_maven_reactors(top);
+                // A reactor prepared before a linked project it uses was offered is prepared again,
+                // until what this one is offered stops changing.
+                let mut offered = None;
+                loop {
+                    for other in &others {
+                        // One that failed is tried again: what it was offered changed.
+                        if nest.building.contains(&other.key()) {
+                            continue;
+                        }
+                        let (workspace, _) = self.linked_workspace(*other, &skip, &nest.models);
+                        let other_dir = model::reactor_dir(self.cache, &other.key());
+                        let lock = self.service.lock(&other_dir);
+                        let _guard = lock.lock().unwrap();
+                        match self.prepared(*other, &other_dir, BuildKind::Build, cancel, &nested, &workspace)? {
+                            Some(prepared) => {
+                                skip.remove(&other.key());
+                                nest.models.insert(other.key(), prepared);
+                            }
+                            None => {
+                                nest.models.remove(&other.key());
+                                skip.insert(other.key(), "the IDE could not prepare its build".to_owned());
+                            }
+                        }
+                    }
+                    let now: Vec<String> =
+                        self.linked_workspace(top, &skip, &nest.models).0.into_iter().map(|l| l.coordinates).collect();
+                    if offered.as_ref() == Some(&now) {
+                        break;
+                    }
+                    offered = Some(now);
+                }
+            }
+            let (linked, kept) = self.linked_workspace(top, &skip, &nest.models);
             let dir = model::reactor_dir(self.cache, &top.key());
             let lock = self.service.lock(&dir);
             let _guard = lock.lock().unwrap();
-            let Some(reactor_model) = self.prepared(top, &dir, kind, cancel, &nested)? else {
+            let Some(reactor_model) = self.prepared(top, &dir, kind, cancel, &nested, &linked)? else {
                 // The build tool's own build reports why (a build script error, a version the
                 // extension doesn't load in).
                 return Ok(Built::Unsupported(format!("{} could not prepare the build", top.name())));
             };
-            let project_at = |path: &Path| {
-                reactor_model
-                    .projects
-                    .iter()
-                    .filter(|p| path.starts_with(&p.dir))
-                    .max_by_key(|p| p.dir.components().count())
-            };
+            nest.models.insert(top.key(), reactor_model.clone());
             let mut force = BTreeSet::new();
-            let projects: Vec<(&ProjectModel, bool)> = match target {
-                Target::Launch { module, test } => {
-                    let Some(project) = reactor_model.projects.iter().find(|p| p.dir == module) else {
-                        return Ok(Built::Unsupported(format!(
-                            "the build has no Java project at {}",
-                            module.display()
-                        )));
-                    };
-                    class_path = class_paths(project, test);
-                    launch_projects(&reactor_model, project, test)
+            if let Target::File(file) = target {
+                force.insert(file.to_path_buf());
+            }
+            let projects = match select(target, &reactor_model) {
+                Ok((projects, launch)) => {
+                    class_path = launch;
+                    projects
                 }
-                Target::Module(path) => {
-                    let Some(project) = project_at(path) else {
-                        return Ok(Built::Unsupported(format!("no Java project holds {}", path.display())));
-                    };
-                    let mut all: Vec<(&ProjectModel, bool)> = Vec::new();
-                    for member in reactor_model.projects.iter().filter(|p| p.dir.starts_with(&project.dir)) {
-                        for set in launch_projects(&reactor_model, member, true) {
-                            if !all.iter().any(|(p, t)| p.dir == set.0.dir && *t == set.1) {
-                                all.push(set);
-                            }
-                        }
-                    }
-                    all
-                }
-                Target::File(file) => {
-                    let Some(project) = project_at(file) else {
-                        return Ok(Built::Unsupported(format!("no Java project holds {}", file.display())));
-                    };
-                    let test = project.test.source_roots.iter().any(|r| file.starts_with(r));
-                    force.insert(file.to_path_buf());
-                    launch_projects(&reactor_model, project, test)
-                }
-                Target::Project => {
-                    let mut all: Vec<(&ProjectModel, bool)> = Vec::new();
-                    for project in &reactor_model.projects {
-                        for set in launch_projects(&reactor_model, project, true) {
-                            if !all.iter().any(|(p, t)| p.dir == set.0.dir && *t == set.1) {
-                                all.push(set);
-                            }
-                        }
-                    }
-                    all
-                }
+                Err(reason) => return Ok(Built::Unsupported(reason)),
             };
+            for project in self.workspace_artifacts(top, &projects) {
+                let module = subdir(self.root, &project.dir);
+                let name = module.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let reason = match top {
+                    Reactor::Gradle(_) => Some("Gradle resolves it from the local repository".to_owned()),
+                    Reactor::Maven(_) => kept.get(&module).cloned(),
+                };
+                if let Some(reason) = reason {
+                    let message = info(format!("{name} runs from its installed jar: {reason}"));
+                    on_event(BuildEvent::Output { text: message_text(&message), stderr: false });
+                    on_event(BuildEvent::Message { message: message.clone() });
+                    messages.push(message);
+                }
+            }
+            // The linked projects the selection resolved to their outputs (on the classpaths or
+            // the processor path) are built first.
+            let mut wanted: Vec<(&Linked, bool)> = Vec::new();
             for (project, test) in &projects {
-                if let Some(reason) = project.unsupported(*test, self.ignored_maven_compile_goals) {
-                    return Ok(Built::Unsupported(reason));
+                let set = project.set(*test);
+                let processors = set.compiler.iter().flat_map(|c| c.processor_path.iter().flatten());
+                for entry in set.classpath.iter().chain(&set.runtime_classpath).chain(processors) {
+                    for l in &linked {
+                        for (output, tests) in [(Some(&l.main), false), (l.test.as_ref(), true)] {
+                            if output == Some(entry) && !wanted.contains(&(l, tests)) {
+                                wanted.push((l, tests));
+                            }
+                        }
+                    }
                 }
-                // A launch of a Java module runs it from the module path, which the language server reports.
-                if project.main.source_roots.iter().any(|r| r.join("module-info.java").is_file()) {
-                    return Ok(Built::Unsupported(format!("{} is a Java module", project.artifact_id)));
+            }
+            let mut upstream: Vec<(PathBuf, PathBuf)> = Vec::new();
+            for (l, tests) in wanted {
+                let name = l.module.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                // Build Project builds every reactor anyway: a rebuild cleans each one once.
+                let kind = if matches!(target, Target::Project) { BuildKind::Build } else { kind };
+                // Built once per operation: a chain of linked projects would build its tail again
+                // from every project above it. Its failure was reported where it was built.
+                if nest.building.contains(&l.reactor) {
+                    // Its build waits for this one: the projects depend on each other.
+                    let message = info(format!("{name} runs from its last build: its build depends on this one"));
+                    on_event(BuildEvent::Output { text: message_text(&message), stderr: false });
+                    on_event(BuildEvent::Message { message: message.clone() });
+                    messages.push(message);
+                } else if nest.done.insert((l.module.clone(), tests)) {
+                    nest.building.push(top.key());
+                    let built =
+                        self.build_in(Target::Launch { module: &l.module, test: tests }, kind, cancel, &nested, nest);
+                    nest.building.pop();
+                    match built? {
+                        Built::Done(outputs) => {
+                            messages.extend(outputs.messages);
+                            written_classes.extend(outputs.written_classes);
+                            upstream_failure = joined_failure(upstream_failure, outputs.failure);
+                        }
+                        Built::Unsupported(reason) => {
+                            let failure = format!("{name} could not be built: {reason}");
+                            upstream_failure = joined_failure(upstream_failure, Some(failure));
+                        }
+                    }
                 }
+                let other_dir = model::reactor_dir(self.cache, &l.reactor);
+                upstream.push((l.main.clone(), state_path_of(&other_dir, &l.key, false, "compile")));
+                if let Some(test_output) = l.test.as_ref().filter(|_| tests) {
+                    upstream.push((test_output.clone(), state_path_of(&other_dir, &l.key, true, "compile")));
+                }
+            }
+            if let Some(reason) = unsupported(&projects, self.ignored_maven_compile_goals) {
+                return Ok(Built::Unsupported(reason));
             }
             if kind == BuildKind::Rebuild {
                 for (project, test) in &projects {
@@ -938,22 +1252,28 @@ impl JavaBuild<'_> {
             }
             if let Some(mut failure) = self.resources(top, &dir, &projects, cancel, &nested)? {
                 failure.class_paths = class_path;
+                failure.failure = joined_failure(upstream_failure, failure.failure);
                 return Ok(Built::Done(failure));
             }
-            let outputs: HashMap<PathBuf, (String, bool)> = reactor_model
+            let outputs: HashMap<PathBuf, PathBuf> = reactor_model
                 .projects
                 .iter()
-                .flat_map(|p| [(p.main.output.clone(), (p.key(), false)), (p.test.output.clone(), (p.key(), true))])
+                .flat_map(|p| {
+                    [false, true].map(|test| (p.set(test).output.clone(), state_path(&dir, p, test, "compile")))
+                })
+                .chain(upstream)
                 .collect();
             let total = projects.len();
+            // This reactor's own errors: those of the builds above are in `upstream_failure`.
+            let own_messages = messages.len();
             for (i, (project, tests)) in projects.iter().enumerate() {
                 on_event(BuildEvent::Progress {
                     message: format!("Compiling {}", project.artifact_id),
                     fraction: Some(i as f32 / total.max(1) as f32),
                 });
                 let set = SetBuild { top, dir: &dir, project, test: *tests, outputs: &outputs, force: &force };
-                if self.compile_set(&set, cancel, on_event, &mut messages)? {
-                    let errors: Vec<String> = messages
+                if self.compile_set(&set, cancel, on_event, &mut messages, &mut written_classes)? {
+                    let errors: Vec<String> = messages[own_messages..]
                         .iter()
                         .filter(|m| m.severity == Severity::Error)
                         .take(5)
@@ -962,13 +1282,143 @@ impl JavaBuild<'_> {
                     let failure = format!("Build failed:\n{}", errors.join("\n"));
                     return Ok(Built::Done(LaunchOutputs {
                         class_paths: class_path,
-                        failure: Some(failure),
+                        failure: joined_failure(upstream_failure, Some(failure)),
                         messages,
+                        written_classes,
                     }));
                 }
             }
         }
-        Ok(Built::Done(LaunchOutputs { class_paths: class_path, failure: None, messages }))
+        Ok(Built::Done(LaunchOutputs { class_paths: class_path, failure: upstream_failure, messages, written_classes }))
+    }
+
+    /// The linked Maven projects of other reactors that `projects` still use as installed jars (the
+    /// local repository's `<group>/<artifact>/<version>/<artifact>-<version>.jar`).
+    fn workspace_artifacts(&self, top: Reactor, projects: &[(&ProjectModel, bool)]) -> Vec<&maven::MavenProject> {
+        let Some(m) = &self.model.maven else { return Vec::new() };
+        let own = top.key();
+        // The linked projects of other reactors by the file name their jar has.
+        let mut by_jar: HashMap<String, Vec<&maven::MavenProject>> = HashMap::new();
+        for p in &m.projects {
+            if p.packaging != "pom" && maven_reactor_dir(m, &p.dir).is_some_and(|other| other.dir != own) {
+                by_jar.entry(format!("{}-{}.jar", p.artifact_id, p.version)).or_default().push(p);
+            }
+        }
+        let mut out: Vec<&maven::MavenProject> = Vec::new();
+        for (project, test) in projects {
+            let set = project.set(*test);
+            for entry in set.classpath.iter().chain(&set.runtime_classpath) {
+                let Some(candidates) = entry.file_name().and_then(|n| n.to_str()).and_then(|n| by_jar.get(n)) else {
+                    continue;
+                };
+                let found = candidates.iter().find(|p| {
+                    entry.parent().is_some_and(|dir| {
+                        dir.ends_with(
+                            p.group_id
+                                .split('.')
+                                .chain([p.artifact_id.as_str(), p.version.as_str()])
+                                .collect::<PathBuf>(),
+                        )
+                    })
+                });
+                if let Some(p) = found
+                    && !out.iter().any(|o| std::ptr::eq(*o, *p))
+                {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// The Maven reactors of the workspace other than `top`.
+    fn other_maven_reactors(&self, top: Reactor) -> Vec<Reactor<'_>> {
+        let own = top.key();
+        let projects = self.model.maven.iter().flat_map(|m| m.projects.iter().filter(|p| !p.aggregated));
+        projects.map(Reactor::Maven).filter(|r| r.key() != own).collect()
+    }
+
+    /// The linked Maven projects of other reactors that `top`'s prepare run resolves as Maven
+    /// resolves the projects of one reactor: from the dependencies their own reactor's last
+    /// prepare run gave them (its profiles and properties applied) and their outputs, in place
+    /// of the installed artifacts (#9365). The others stay installed, by project folder with
+    /// why: the reactors in `skip` (with the reason), and projects the IDE doesn't build.
+    /// `models`: the reactors' models prepared in this build, used before what the records hold.
+    fn linked_workspace(
+        &self,
+        top: Reactor,
+        skip: &HashMap<String, String>,
+        models: &HashMap<String, ReactorModel>,
+    ) -> (Vec<Linked>, HashMap<PathBuf, String>) {
+        let mut linked = Vec::new();
+        let mut kept = HashMap::new();
+        let Some(m) = &self.model.maven else { return (linked, kept) };
+        for other in self.other_maven_reactors(top) {
+            let Reactor::Maven(other_top) = other else { continue };
+            let dir = model::reactor_dir(self.cache, &other.key());
+            let record = match skip.get(&other.key()) {
+                Some(reason) => Err(reason.clone()),
+                None => models
+                    .get(&other.key())
+                    .cloned()
+                    .or_else(|| model::load_record(&dir).map(|r| r.model))
+                    .ok_or_else(|| "the IDE could not prepare its build".to_owned()),
+            };
+            // A reactor using this one's outputs depends on it: offered back, each would build
+            // first. The projects stay installed here, so the cycle is cut the same way each time.
+            let own_outputs = model::output_root(self.cache, &top.key());
+            let record = record.and_then(|model| {
+                let uses_this = model.projects.iter().any(|p| {
+                    [&p.main, &p.test].iter().any(|set| {
+                        let processors = set.compiler.iter().flat_map(|c| c.processor_path.iter().flatten());
+                        set.classpath
+                            .iter()
+                            .chain(&set.runtime_classpath)
+                            .chain(processors)
+                            .any(|e| e.starts_with(&own_outputs))
+                    })
+                });
+                if uses_this { Err("its build depends on this one".to_owned()) } else { Ok(model) }
+            });
+            let reactor_model = match record {
+                Ok(model) => model,
+                Err(reason) => {
+                    for p in reactor_projects_of(m, other_top) {
+                        kept.insert(subdir(self.root, &p.dir), reason.clone());
+                    }
+                    continue;
+                }
+            };
+            for p in reactor_model.projects.iter().filter(|p| p.packaging != "pom") {
+                let pom = dir.join("poms").join(format!("{}.{}.pom", p.group_id, p.artifact_id));
+                let reason = |test| match select(Target::Launch { module: &p.dir, test }, &reactor_model) {
+                    Err(reason) => Some(format!("the IDE doesn't build it ({reason})")),
+                    Ok((projects, _)) => unsupported(&projects, self.ignored_maven_compile_goals)
+                        .map(|reason| format!("the IDE doesn't build it ({reason})")),
+                };
+                // Its tests jar stays installed when the IDE builds its main classes only.
+                let skipped = p.test.compiler.as_ref().and_then(|c| c.skip) == Some(true);
+                let test = (reason(true).is_none() && !skipped).then(|| p.test.output.clone());
+                let main_skipped = p.main.compiler.as_ref().and_then(|c| c.skip) == Some(true);
+                let reason = reason(false)
+                    .or_else(|| main_skipped.then(|| "its main compile is skipped".to_owned()))
+                    .or_else(|| (!pom.is_file()).then(|| "the IDE could not prepare its build".to_owned()));
+                if let Some(reason) = reason {
+                    kept.insert(p.dir.clone(), reason);
+                    continue;
+                }
+                linked.push(Linked {
+                    coordinates: format!("{}:{}:{}", p.group_id, p.artifact_id, p.version),
+                    pom,
+                    main: p.main.output.clone(),
+                    test,
+                    module: p.dir.clone(),
+                    key: format!("{}:{}", p.group_id, p.artifact_id),
+                    reactor: other.key(),
+                });
+            }
+        }
+        (linked, kept)
     }
 
     /// The reactor's model, from the record when it is current, else from a prepare run.
@@ -980,21 +1430,45 @@ impl JavaBuild<'_> {
         kind: BuildKind,
         cancel: &CancellationToken,
         on_event: &(dyn Fn(BuildEvent) + Sync),
+        workspace: &[Linked],
     ) -> IdeResult<Option<ReactorModel>> {
         let out = model::output_root(self.cache, &top.key());
         let model_file = dir.join("model.json");
+        // The Maven run without the linked projects, when it has some.
+        let mut without_linked = None;
         let (step, fingerprint) = match top {
             Reactor::Maven(top) => {
                 let m = self.model.maven.as_ref().expect("a Maven reactor");
                 let reactor = reactor_projects_of(m, top);
-                let goals = ["process-resources".to_owned(), "resources:testResources".to_owned()];
-                let step = model::maven_step(self.root, top, self.jar, &out, Some(&model_file), &goals);
+                let mut args = vec!["process-resources".to_owned(), "resources:testResources".to_owned()];
+                // What the linked projects of other reactors resolve to, read by the extension.
+                let mut linked_inputs = Vec::new();
+                if !workspace.is_empty() {
+                    let file = dir.join("workspace.tsv");
+                    let text: String = workspace
+                        .iter()
+                        .map(|l| {
+                            let test = l.test.as_ref().map(|t| t.display().to_string()).unwrap_or_default();
+                            format!("{}\t{}\t{}\t{test}\n", l.coordinates, l.pom.display(), l.main.display())
+                        })
+                        .collect();
+                    if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+                        std::fs::create_dir_all(dir)?;
+                        std::fs::write(&file, text)?;
+                    }
+                    without_linked = Some(model::maven_step(self.root, top, self.jar, &out, Some(&model_file), &args));
+                    args.push(format!("-Dopenidea.build.workspace={}", file.display()));
+                    linked_inputs.push(file);
+                    linked_inputs.extend(workspace.iter().map(|l| l.pom.clone()));
+                }
+                let step = model::maven_step(self.root, top, self.jar, &out, Some(&model_file), &args);
                 let fingerprint = model::prepare_fingerprint(
                     self.root,
                     &reactor,
                     &step,
                     self.local_repo.clone(),
                     self.jar_version,
+                    linked_inputs,
                     cancel,
                 )?;
                 (step, fingerprint)
@@ -1012,6 +1486,9 @@ impl JavaBuild<'_> {
             && record.fingerprint == *current
             && model::generated_roots_exist(&record.model)
         {
+            if let Ok(text) = std::fs::read_to_string(dir.join("fallback.txt")) {
+                on_event(BuildEvent::Output { text, stderr: false });
+            }
             return Ok(Some(record.model));
         }
         on_event(BuildEvent::Progress {
@@ -1020,7 +1497,26 @@ impl JavaBuild<'_> {
         });
         let _ = std::fs::remove_file(&model_file);
         let plan = BuildPlan { system: top.system(), title: String::new(), steps: vec![step] };
-        let result = crate::compile::run(self.root, &plan, cancel, on_event)?;
+        let mut result = crate::compile::run(self.root, &plan, cancel, on_event)?;
+        // Why the recorded model keeps the linked projects' installed jars, said again on reuse.
+        let fallback = dir.join("fallback.txt");
+        let _ = std::fs::remove_file(&fallback);
+        // A goal that needs a linked project's jar as an archive (`dependency:unpack`) rejects
+        // its classes folder: prepared again without the linked projects, they stay installed.
+        if !result.success
+            && let Some(step) = without_linked
+        {
+            let text = format!(
+                "{} is prepared again with the linked projects' installed jars: the run with their outputs failed\n",
+                top.name()
+            );
+            on_event(BuildEvent::Output { text: text.clone(), stderr: false });
+            let plan = BuildPlan { system: top.system(), title: String::new(), steps: vec![step] };
+            result = crate::compile::run(self.root, &plan, cancel, on_event)?;
+            if result.success {
+                std::fs::write(&fallback, text)?;
+            }
+        }
         if !result.success {
             return Ok(None);
         }
@@ -1097,6 +1593,7 @@ impl JavaBuild<'_> {
                 class_paths: Vec::new(),
                 failure: Some(format!("{} could not process the resources", top.name())),
                 messages: result.messages,
+                ..Default::default()
             }));
         }
         for (project, test, stamp) in changed {
@@ -1152,6 +1649,7 @@ impl JavaBuild<'_> {
         cancel: &CancellationToken,
         on_event: &(dyn Fn(BuildEvent) + Sync),
         messages: &mut Vec<BuildMessage>,
+        written_classes: &mut Vec<PathBuf>,
     ) -> IdeResult<bool> {
         let SetBuild { top, dir, project, test, outputs, force } = *build;
         let set = project.set(test);
@@ -1172,9 +1670,7 @@ impl JavaBuild<'_> {
         let upstream_states: Vec<(PathBuf, PathBuf)> = classpath
             .iter()
             .filter(|e| **e != set.output)
-            .filter_map(|e| {
-                outputs.get(e).map(|(key, entry_test)| (e.clone(), state_path_of(dir, key, *entry_test, "compile")))
-            })
+            .filter_map(|e| outputs.get(e).map(|state| (e.clone(), state.clone())))
             .collect();
         let libraries: Vec<PathBuf> =
             classpath.iter().filter(|e| **e != set.output && !outputs.contains_key(*e)).cloned().collect();
@@ -1187,6 +1683,7 @@ impl JavaBuild<'_> {
             options,
             libraries,
             upstream_states,
+            processor_states: processor_states(&config, &classpath, outputs),
             processor_path: config.processor_path.unwrap_or_default(),
             jvm_args: jvm_config(top, &subdir(self.root, top.rel_dir())),
             java_home,
@@ -1198,6 +1695,7 @@ impl JavaBuild<'_> {
             clean: false,
         };
         let outcome = self.service.compile_incremental(&incremental_set, cancel, on_event, messages)?;
+        written_classes.extend(outcome.written_classes);
         Ok(outcome.failed)
     }
 
@@ -1222,8 +1720,144 @@ impl JavaBuild<'_> {
     }
 }
 
+/// The failures of the builds a launch needed first and of its own, both reported.
+/// What one outer build shares with the builds of linked reactors inside it.
+#[derive(Default)]
+struct Nesting {
+    /// The reactors whose builds wait for the current one (their keys).
+    building: Vec<String>,
+    /// The linked modules built so far, with whether their tests were.
+    done: HashSet<(PathBuf, bool)>,
+    /// The reactors' models prepared so far, by key.
+    models: HashMap<String, ReactorModel>,
+}
+
+/// A linked Maven project of another reactor, resolved from the workspace.
+struct Linked {
+    /// `groupId:artifactId:version`.
+    coordinates: String,
+    /// Its dependencies as its own reactor's prepare run resolved its model.
+    pom: PathBuf,
+    main: PathBuf,
+    /// `None` when the IDE doesn't build its tests.
+    test: Option<PathBuf>,
+    module: PathBuf,
+    /// `groupId:artifactId`.
+    key: String,
+    reactor: String,
+}
+
+impl PartialEq for Linked {
+    fn eq(&self, other: &Self) -> bool {
+        self.module == other.module
+    }
+}
+
+/// Why the IDE doesn't compile `projects`, if it doesn't.
+fn unsupported(projects: &[(&ProjectModel, bool)], ignored_maven_compile_goals: &[String]) -> Option<String> {
+    projects.iter().find_map(|(project, test)| {
+        project.unsupported(*test, ignored_maven_compile_goals).or_else(|| {
+            // A launch of a Java module runs it from the module path, which the language server reports.
+            project
+                .main
+                .source_roots
+                .iter()
+                .any(|r| r.join("module-info.java").is_file())
+                .then(|| format!("{} is a Java module", project.artifact_id))
+        })
+    })
+}
+
+/// The compile and resources states of the reactor outputs javac loads annotation processors
+/// from, none when processing is off: the processor path, else the classpath entries that hold
+/// a processor, or all of them when processors are named.
+fn processor_states(
+    config: &CompilerConfig,
+    classpath: &[PathBuf],
+    outputs: &HashMap<PathBuf, PathBuf>,
+) -> Vec<PathBuf> {
+    let search: Vec<&PathBuf> = match &config.processor_path {
+        _ if config.proc.as_deref() == Some("none") => Vec::new(),
+        Some(path) if !path.is_empty() => path.iter().collect(),
+        _ => {
+            let named = config.annotation_processors.as_ref().is_some_and(|p| !p.is_empty());
+            classpath
+                .iter()
+                .filter(|e| named || e.join("META-INF/services/javax.annotation.processing.Processor").is_file())
+                .collect()
+        }
+    };
+    search
+        .into_iter()
+        .filter_map(|e| outputs.get(e))
+        .flat_map(|compile| {
+            let name = compile.file_name().map(|n| n.to_string_lossy().replace("-compile.json", "-resources.json"));
+            [Some(compile.clone()), name.map(|n| compile.with_file_name(n))]
+        })
+        .flatten()
+        .collect()
+}
+
+fn joined_failure(upstream: Option<String>, own: Option<String>) -> Option<String> {
+    match (upstream, own) {
+        (Some(upstream), Some(own)) => Some(format!("{upstream}\n{own}")),
+        (upstream, own) => upstream.or(own),
+    }
+}
+
+/// Source sets of a reactor model, each a project and whether it is its tests.
+type Sets<'m> = Vec<(&'m ProjectModel, bool)>;
+
+/// The source sets `target` compiles in `model`, dependencies first, and for a launch the
+/// classpath it runs with; why the service can't build it otherwise.
+fn select<'m>(target: Target, model: &'m ReactorModel) -> Result<(Sets<'m>, Vec<PathBuf>), String> {
+    let project_at = |path: &Path| {
+        model.projects.iter().filter(|p| path.starts_with(&p.dir)).max_by_key(|p| p.dir.components().count())
+    };
+    let merge = |all: &mut Sets<'m>, sets: Sets<'m>| {
+        for set in sets {
+            if !all.iter().any(|(p, t)| p.dir == set.0.dir && *t == set.1) {
+                all.push(set);
+            }
+        }
+    };
+    match target {
+        Target::Launch { module, test } => {
+            let Some(project) = model.projects.iter().find(|p| p.dir == module) else {
+                return Err(format!("the build has no Java project at {}", module.display()));
+            };
+            Ok((launch_projects(model, project, test), class_paths(project, test)))
+        }
+        Target::Module(path) => {
+            let Some(project) = project_at(path) else {
+                return Err(format!("no Java project holds {}", path.display()));
+            };
+            let mut all = Vec::new();
+            for member in model.projects.iter().filter(|p| p.dir.starts_with(&project.dir)) {
+                merge(&mut all, launch_projects(model, member, true));
+            }
+            Ok((all, Vec::new()))
+        }
+        Target::File(file) => {
+            let Some(project) = project_at(file) else {
+                return Err(format!("no Java project holds {}", file.display()));
+            };
+            let test = project.test.source_roots.iter().any(|r| file.starts_with(r));
+            Ok((launch_projects(model, project, test), Vec::new()))
+        }
+        Target::Project => {
+            let mut all = Vec::new();
+            for project in &model.projects {
+                merge(&mut all, launch_projects(model, project, true));
+            }
+            Ok((all, Vec::new()))
+        }
+    }
+}
+
 /// The source sets a launch of `target` needs, dependencies first: its main classes (and
-/// its test classes for a test launch) and the reactor projects on their classpath.
+/// its test classes for a test launch) and the reactor projects on their classpath or their
+/// annotation processor path.
 fn launch_projects<'a>(model: &'a ReactorModel, target: &'a ProjectModel, test: bool) -> Vec<(&'a ProjectModel, bool)> {
     let by_output: HashMap<&Path, &ProjectModel> =
         model.projects.iter().map(|p| (p.main.output.as_path(), p)).collect();
@@ -1248,6 +1882,14 @@ fn launch_projects<'a>(model: &'a ReactorModel, target: &'a ProjectModel, test: 
                 visit(upstream, false, by_output, by_test_output, seen, out);
             } else if let Some(upstream) = by_test_output.get(entry.as_path()).filter(|p| p.dir != project.dir) {
                 visit(upstream, true, by_output, by_test_output, seen, out);
+            }
+        }
+        // javac loads the processors from `-processorpath`, whose reactor modules the classpath
+        // need not name at all: their classes have to exist before this project compiles, or javac
+        // reads the processor's `META-INF/services` from an output folder no compile has filled yet.
+        for entry in project.set(test).compiler.iter().flat_map(|c| c.processor_path.iter().flatten()) {
+            if let Some(upstream) = by_output.get(entry.as_path()).filter(|p| p.dir != project.dir) {
+                visit(upstream, false, by_output, by_test_output, seen, out);
             }
         }
         out.push((project, test));

@@ -3,6 +3,8 @@
  * editor change markers / annotations, Commit and Git tool windows, diff,
  * merge and Local History editors, remote operations.
  */
+import { auxiliaryWindow } from "@/platform/auxWindow";
+import { installInclusionSync } from "./inclusionSync";
 import { onWorkflowSettingsChange, workflowSettings } from "@/platform/workflowSettings";
 import { installBackendChangelists } from "./backendChangelists";
 import { gateByVcsKind } from "./vcsKind";
@@ -57,7 +59,7 @@ import { registerCompareActions } from "./compare";
 import { activateDiffViewer } from "./diffViewer";
 import { installDiffEditorHost } from "./DiffWindow";
 import { VcsDialogHost } from "./dialogs";
-import { installCloneHandoff } from "./clone";
+import { installCloneFinishedEvents, installCloneHandoff } from "./clone";
 import { changeMarkers, hasLinkedHistory } from "./gutter";
 import { installHunkPopup } from "./HunkPopup";
 import { LOCAL_HISTORY_KIND } from "./localHistoryKind";
@@ -116,6 +118,7 @@ function trackMergeRebaseItem(): () => void {
       dispose = registerTitleItem({
         id: "vcs.mergeRebase",
         title: "Merge/Rebase Widget",
+        icon: "git-merge",
         align: "left",
         priority: 11,
         component: MergeRebaseWidget,
@@ -141,6 +144,7 @@ function trackTitleItem(): () => void {
         registerTitleItem({
           id: "vcs.branch",
           title: "VCS Widget",
+          icon: "branch",
           align: "left",
           priority: 10,
           component: BranchWidget,
@@ -168,7 +172,7 @@ function trackTitleItem(): () => void {
  * The Commit tool window exists with the non-modal commit interface only; with the
  * modal one its tabs move to the Git tool window (and Commit… opens a dialog).
  */
-function trackCommitWindow(): () => void {
+export function trackCommitWindow(): () => void {
   let dispose: (() => void) | null = null;
   const sync = (nonModal: boolean) => {
     if (nonModal && !dispose) {
@@ -223,6 +227,7 @@ function registerGitContributions(): () => void {
     trackMergeRebaseItem(),
     installHunkPopup(),
     installCloneHandoff(),
+    installCloneFinishedEvents(),
     registerOverlay({ id: "vcs.branches", component: BranchesPopupHost }),
     registerOverlay({ id: "vcs.syncCommits", component: SyncCommitsPopupHost }),
     activateConflictBanner(),
@@ -441,6 +446,7 @@ export function activate(): () => void {
     }),
     installFileConfirmations(),
     installDiffEditorHost(),
+    auxiliaryWindow() === null ? installInclusionSync(null) : () => {},
     // Settings › Git › Sign-off commit: the default of Commit Options › Sign-off Commit.
     onWorkflowSettingsChange(
       (w) => w.vcs.git.signOff,

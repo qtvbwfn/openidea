@@ -126,11 +126,12 @@ const DRAG_THRESHOLD = 4;
  * editable text the pointer passes over even when the press selected nothing
  * (#3334), so every pointer-driven drag, built on `startPointerDrag` or not, uses this.
  */
-export function beginDrag(): () => void {
+export function beginDrag(cursor: "grabbing" | "default" = "grabbing"): () => void {
   window.getSelection()?.removeAllRanges();
   const html = document.documentElement;
   html.classList.add(styles.dragging!);
-  return () => html.classList.remove(styles.dragging!);
+  if (cursor === "default") html.classList.add(styles.defaultCursor!);
+  return () => html.classList.remove(styles.dragging!, styles.defaultCursor!);
 }
 
 /** Settings › Appearance › "Drag-and-drop with Alt pressed only" for tabs and stripe buttons. */
@@ -155,7 +156,7 @@ export interface PointerDrop {
  * (an editor tab released outside the window detaches into a new window).
  */
 export function startPointerDrag(
-  e: { button: number; clientX: number; clientY: number; altKey: boolean },
+  e: { button: number; pointerType?: string; clientX: number; clientY: number; altKey: boolean },
   source: HTMLElement,
   data: DragData,
   opts: {
@@ -168,9 +169,16 @@ export function startPointerDrag(
      * `display: contents` element carrying them, so the container's descendant rules still match it.
      */
     ghostContext?: string;
+    /**
+     * Called when the pointer leaves the viewport while the drag is active; returning `true`
+     * hands ownership to an OS drag and tears down the in-window drag ghost.
+     */
+    onLeaveWindow?: () => boolean;
   } = {},
 ) {
   if (e.button !== 0 || (!opts.always && requiresAlt() && !e.altKey)) return;
+  // A finger panning a phone tree or tab strip must not start a desktop drag.
+  if (e.pointerType === "touch" && source.closest("[data-mobile-shell]")) return;
   const start = { x: e.clientX, y: e.clientY };
   let ghost: HTMLElement | null = null;
   let context: HTMLElement | null = null;
@@ -208,6 +216,17 @@ export function startPointerDrag(
     }
     // Late moves after release may still precede the pointerup; ignore, don't cancel the drop.
     if (!(ev.buttons & 1)) return;
+    if (
+      opts.onLeaveWindow &&
+      isOutsideWindow({ left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight }, ev.clientX, ev.clientY)
+    ) {
+      session.cancel();
+      cleanup();
+      if (opts.onLeaveWindow()) {
+        opts.onEnd?.(true);
+        return;
+      }
+    }
     ghost.style.transform = `translate(${ev.clientX - start.x}px, ${ev.clientY - start.y}px)`;
     ghost.classList.toggle(styles.noTarget!, !session.move(ev.clientX, ev.clientY));
   };
@@ -230,6 +249,7 @@ export function startPointerDrag(
     opts.onEnd?.(true);
   };
   const cleanup = () => {
+    window.removeEventListener("pointerdown", onCancel, true);
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
     window.removeEventListener("pointercancel", onCancel);
@@ -243,6 +263,7 @@ export function startPointerDrag(
     cleanup();
     opts.onEnd?.(dragged);
   };
+  window.addEventListener("pointerdown", onCancel, true);
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
   window.addEventListener("pointercancel", onCancel);

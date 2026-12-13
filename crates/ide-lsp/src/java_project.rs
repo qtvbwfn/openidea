@@ -41,10 +41,68 @@ impl LspManager {
     /// The java-analyzer executable among the Java servers of `path`, whatever the server is
     /// named in settings: its `dap` subcommand debugs modules jdtls doesn't serve.
     pub fn java_analyzer_binary(&self, path: &Path) -> Option<PathBuf> {
-        self.servers_for(&LanguageId::new("java"), path).into_iter().find_map(|s| {
-            let binary = binary(&s);
-            is_java_analyzer(&binary).then_some(binary)
-        })
+        self.java_analyzer(path).map(|server| binary(&server))
+    }
+
+    /// Resolve the fallback before a cold Debug or Attach commits to an adapter.
+    pub async fn java_debug_uses_analyzer(self: &Arc<Self>, path: &Path) -> IdeResult<bool> {
+        if self.java_served_by_jdtls(path) {
+            return Ok(false);
+        }
+        let Some(analyzer) = self.java_analyzer(path) else { return Ok(false) };
+        if !analyzer.gave_up() && analyzer.resolved_binary.read().is_none() {
+            let manager = self.clone();
+            let probe = analyzer.clone();
+            let available = tokio::task::spawn_blocking(move || {
+                manager.launcher.available(&manager.configured(&probe), &probe.root)
+            })
+            .await
+            .map_err(|e| IdeError::internal(e.to_string()))?;
+            if !available {
+                // Let normal startup publish Missing and expose jdtls. When the
+                // executable is installed, Debug needn't wait for an LSP import.
+                self.ensure_started(&analyzer);
+                analyzer.wait_ready(READY_TIMEOUT).await;
+            }
+        }
+        Ok(!self.java_served_by_jdtls(path))
+    }
+
+    fn java_analyzer(&self, path: &Path) -> Option<Arc<Server>> {
+        self.servers_for(&LanguageId::new("java"), path).into_iter().find(|server| is_java_analyzer(&binary(server)))
+    }
+
+    /// Re-imports projects on java-analyzer even when their build files did not change, as
+    /// [`Self::java_update_project_configs`] does on jdtls. java-analyzer has no command for it;
+    /// it re-imports when a build file it watches changes, so `files` are reported as changed.
+    pub fn java_analyzer_reimport(&self, files: &[PathBuf]) {
+        let java = LanguageId::new("java");
+        let mut targets: HashMap<_, (Running, Vec<Value>)> = HashMap::new();
+        for file in files {
+            for server in self.servers_for(&java, file) {
+                if is_java_analyzer(&binary(&server))
+                    && let Some(run) = server.running()
+                {
+                    let (_, changes) = targets.entry(server.id).or_insert_with(|| (run, Vec::new()));
+                    changes.push(json!({ "uri": uri::path_to_uri(file), "type": 2 }));
+                }
+            }
+        }
+        for (run, changes) in targets.into_values() {
+            if let Err(e) = run.peer.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes })) {
+                tracing::debug!("java-analyzer: didChangeWatchedFiles: {e}");
+            }
+        }
+    }
+
+    /// Where jdtls is looked up for a class file: the project root, unless jdtls doesn't serve it
+    /// (a root without a build file) and the class is on disk in the project, then its module.
+    pub(crate) fn jdtls_class_route<'a>(&'a self, path: &'a Path, archive: bool) -> &'a Path {
+        if archive || !path.starts_with(&self.project_root) || self.java_served_by_jdtls(&self.project_root) {
+            &self.project_root
+        } else {
+            path
+        }
     }
 
     /// Resolve a compiled class to the document that the project's Java server opens.
@@ -55,10 +113,11 @@ impl LspManager {
         archive: Option<(PathBuf, String)>,
         internal_name: impl Future<Output = IdeResult<String>>,
     ) -> IdeResult<String> {
-        if self.java_served_by_jdtls(&self.project_root) {
+        let jdtls_route = self.jdtls_class_route(path, archive.is_some());
+        if self.java_served_by_jdtls(jdtls_route) {
             let result = self.jdtls_class_file(path, archive.clone()).await;
             // Starting jdtls can expose a configured fallback.
-            if result.is_ok() || self.java_served_by_jdtls(&self.project_root) {
+            if result.is_ok() || self.java_served_by_jdtls(jdtls_route) {
                 return result;
             }
         }
@@ -91,6 +150,10 @@ impl LspManager {
             return uri::uri_to_path(&doc.uri)
                 .map(|path| path.to_string_lossy().into_owned())
                 .ok_or_else(|| IdeError::new(ErrorKind::Protocol, format!("{CLASS_FILE}: expected a file URI")));
+        }
+        // A preferred server found missing only now exposes the jdtls fallback.
+        if self.java_served_by_jdtls(jdtls_route) {
+            return self.jdtls_class_file(path, archive).await;
         }
         Err(crate::unsupported(&servers, "Java class-file resolution"))
     }
@@ -390,20 +453,64 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn missing_jdtls_leaves_java_analyzer_to_serve_the_module() {
+    fn missing_java_analyzer_leaves_jdtls_to_serve_the_module() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
         let manager =
             LspManager::new(root.to_path_buf(), Arc::new(LanguageRegistry::load(None).unwrap()), Arc::new(|_| {}));
-        assert!(manager.java_served_by_jdtls(root));
-        assert!(manager.java_analyzer_binary(root).is_none());
-
-        let jdtls = manager.servers_for(&LanguageId::new("java"), root).into_iter().find(|s| s.name == JDTLS).unwrap();
-        let generation = jdtls.begin_start().unwrap();
-        assert!(jdtls.fail_start(generation, Conn::Missing, manager.sink(), ServerStatus::Missing, None));
-
         assert!(!manager.java_served_by_jdtls(root));
         assert_eq!(manager.java_analyzer_binary(root).as_deref(), Some(Path::new("java-analyzer")));
+
+        let analyzer = manager
+            .servers_for(&LanguageId::new("java"), root)
+            .into_iter()
+            .find(|s| s.name == "java-analyzer")
+            .unwrap();
+        let generation = analyzer.begin_start().unwrap();
+        assert!(analyzer.fail_start(generation, Conn::Missing, manager.sink(), ServerStatus::Missing, None));
+
+        assert!(manager.java_served_by_jdtls(root));
+    }
+
+    #[tokio::test]
+    async fn first_debug_uses_jdtls_when_the_configured_analyzer_is_missing() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let manager =
+            LspManager::new(root.to_path_buf(), Arc::new(LanguageRegistry::load(None).unwrap()), Arc::new(|_| {}));
+        let missing = root.join("missing/java-analyzer");
+        manager.set_config_hook(Box::new(move |cfg, _| {
+            if cfg.name == "java-analyzer" {
+                cfg.command = missing.to_string_lossy().into_owned();
+            }
+        }));
+
+        assert!(!manager.java_served_by_jdtls(root));
+        assert!(!manager.java_debug_uses_analyzer(root).await.unwrap());
+        assert!(manager.java_served_by_jdtls(root));
+    }
+
+    #[tokio::test]
+    async fn first_debug_keeps_an_installed_analyzer_without_starting_it() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let manager =
+            LspManager::new(root.to_path_buf(), Arc::new(LanguageRegistry::load(None).unwrap()), Arc::new(|_| {}));
+        let command = root.join(if cfg!(windows) { "java-analyzer.exe" } else { "java-analyzer" });
+        std::fs::write(&command, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        manager.set_config_hook(Box::new(move |cfg, _| {
+            if cfg.name == "java-analyzer" {
+                cfg.command = command.to_string_lossy().into_owned();
+            }
+        }));
+
+        assert!(manager.java_debug_uses_analyzer(root).await.unwrap());
+        assert_eq!(manager.java_analyzer(root).unwrap().status(), ServerStatus::Stopped);
     }
 
     #[test]

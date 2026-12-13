@@ -9,10 +9,16 @@ const projectCurrent = vi.fn();
 const windowOpenProject = vi.fn();
 const windowOpenFiles = vi.fn();
 const windowGroupJoin = vi.fn();
+const windowGroupSelect = vi.fn();
 const windowTakeLaunch = vi.fn();
 const windowCompleteLaunch = vi.fn();
 const wslResolve = vi.fn();
 const windowOpenRemote = vi.fn();
+// The phone opens a project through the paired desktop's `open_project`.
+const phoneOpenProject = vi.fn(async (path: string) => ({
+  status: "ok",
+  data: { root: path, name: path, trusted: true, isGit: false, settings: {} },
+}));
 const cancelClose = vi.fn();
 const notify = vi.fn();
 const listen = vi.fn();
@@ -27,7 +33,7 @@ vi.mock("@/platform/remote", async (original) => ({
   connectRemote: vi.fn(async () => {}),
 }));
 // The backend answers with the global settings, here: whatever the test set up.
-const lightEditOpen = vi.fn(async (_path: string) => ({ status: "ok", data: useProject.getState().settings ?? {} }));
+const lightEditOpen = vi.fn(async (_path: string) => ok({ settings: useProject.getState().settings ?? {} }));
 // Paths ending in `.txt` are files, the rest folders; `/gone` does not exist.
 const fsEntryKind = vi.fn(async (p: string) =>
   p === "/gone"
@@ -55,10 +61,12 @@ vi.mock("@/platform/ipc", async (orig) => {
       windowOpenProject: (...a: unknown[]) => windowOpenProject(...a),
       windowOpenFiles: (...a: unknown[]) => windowOpenFiles(...a),
       windowGroupJoin: (...a: unknown[]) => windowGroupJoin(...a),
+      windowGroupSelect: (...a: unknown[]) => windowGroupSelect(...a),
       windowTakeLaunch: () => windowTakeLaunch(),
       windowCompleteLaunch: () => windowCompleteLaunch(),
       wslResolve: (p: string) => wslResolve(p),
       windowOpenRemote: (...a: unknown[]) => windowOpenRemote(...a),
+      openProject: (p: string) => phoneOpenProject(p),
       lightEditOpen: (p: string) => lightEditOpen(p),
       fsReadDir: (p: string) => fsReadDir(p),
       fsEntryKind: (p: string) => fsEntryKind(p),
@@ -125,8 +133,17 @@ beforeEach(() => {
   workspaceAttach.mockReset();
   workspaceUpdate.mockReset();
   projectCurrent.mockReset();
-  for (const f of [windowOpenProject, windowOpenFiles, windowGroupJoin, windowTakeLaunch, wslResolve]) f.mockReset();
+  for (const f of [
+    windowOpenProject,
+    windowOpenFiles,
+    windowGroupJoin,
+    windowGroupSelect,
+    windowTakeLaunch,
+    wslResolve,
+  ])
+    f.mockReset();
   windowGroupJoin.mockResolvedValue(ok(null));
+  windowGroupSelect.mockResolvedValue(ok(null));
   windowTakeLaunch.mockResolvedValue(null);
   windowCompleteLaunch.mockReset().mockResolvedValue(ok(null));
   wslResolve.mockResolvedValue(null);
@@ -181,6 +198,25 @@ describe("openProjectInWindow", () => {
     windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "project-1" }));
     await openProjectInWindow("/p/a", false);
     expect(windowOpenProject).toHaveBeenCalledWith("/p/a", true, [], false);
+  });
+
+  it("opens in the phone's one window, also a project New Project just created (no desktop windows)", async () => {
+    vi.stubEnv("VITE_OPENIDEA_PHONE", "1");
+    useProject.setState(projectState("/p/b") as never);
+    try {
+      await openProjectInWindow("/p/untitled8", true);
+      await openProjectWithPolicy("/p/other");
+      // A worktree or a plugin asking for a new window.
+      const openPath = windowActions().find((a) => a.id === "file.openProjectPath")!;
+      await openPath.run({ arg: { path: "/p/worktree", newWindow: true } } as never);
+      expect(windowOpenProject).not.toHaveBeenCalled();
+      expect(phoneOpenProject.mock.calls.map(([p]) => p)).toEqual(["/p/untitled8", "/p/other", "/p/worktree"]);
+      expect(useProject.getState().project?.root).toBe("/p/worktree");
+      expect(notify).not.toHaveBeenCalled();
+    } finally {
+      sessionStorage.removeItem("openidea.phone.project");
+      vi.unstubAllEnvs();
+    }
   });
 
   it("does nothing locally when another window was focused", async () => {
@@ -845,6 +881,48 @@ describe("Project tabs", () => {
     windowOpenProject.mockRejectedValueOnce(new Error("Window closed"));
     await openProjectWithPolicy("/p/b");
     expect(notify).toHaveBeenCalledWith(expect.objectContaining({ level: "error", body: "Window closed" }));
+  });
+  it("keeps project-tab actions enabled while a project is opening in a grouped tab", async () => {
+    const { executeAction, isActionEnabled, isActionKeyEnabled, registerActions } = await import("@/platform/actions");
+    const { useWindowGroup } = await import("@/platform/windowGroups");
+    const dispose = registerActions(windowActions());
+    try {
+      useProject.setState({ project: null, opening: true, openingPath: "ssh://box/srv/idea" } as never);
+      useWindowGroup.setState({
+        tabs: [
+          { label: "main", name: "local", root: "/local", current: false },
+          { label: "project-1", name: "idea", root: "ssh://box/srv/idea", current: true },
+        ],
+      });
+      const tabActionIds = [
+        "window.selectTab",
+        "window.nextTab",
+        "window.previousTab",
+        "window.closeTab",
+        "window.closeOtherTabs",
+        "window.closeTabsToLeft",
+        "window.closeTabsToRight",
+        "window.detachTab",
+        "window.reorderTabs",
+        "window.setTabColor",
+      ];
+      for (const id of tabActionIds) {
+        const action = windowActions().find((a) => a.id === id)!;
+        expect(isActionEnabled(action), id).toBe(true);
+        expect(isActionKeyEnabled(action), id).toBe(true);
+      }
+      expect(isActionEnabled(windowActions().find((a) => a.id === "window.new")!)).toBe(false);
+      expect(await executeAction("window.selectTab", "main")).toBe(true);
+      expect(windowGroupSelect).toHaveBeenCalledWith("main");
+
+      // Outside a window group, tab actions still honour `when: "windowGrouped"`.
+      useWindowGroup.setState({ tabs: [] });
+      expect(isActionEnabled(windowActions().find((a) => a.id === "window.selectTab")!)).toBe(false);
+    } finally {
+      dispose();
+      useWindowGroup.setState({ tabs: [] });
+      useProject.setState({ project: null, opening: false, openingPath: null } as never);
+    }
   });
 });
 

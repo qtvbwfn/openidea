@@ -23,6 +23,7 @@ import {
   indentString,
   getIndentation,
   ensureSyntaxTree,
+  language as languageFacet,
 } from "@codemirror/language";
 import {
   copyLineDown,
@@ -40,6 +41,7 @@ import { SearchCursor } from "@codemirror/search";
 import { humpLeft, humpRight, wordStartLeft } from "../model/camelHumps";
 import { cycleIdentifierCase, wordSpan, type IdentifierCase } from "../model/identifierCase";
 import { restartSticky } from "./stickySelection";
+import { charAround } from "@/platform/codePoints";
 
 type Tree = ReturnType<typeof syntaxTree>;
 type Node = ReturnType<Tree["resolveInner"]>;
@@ -261,9 +263,16 @@ export const occurrenceSearch = StateField.define<OccurrenceSearch | null>({
   },
 });
 
-const IDENT = /[\p{L}\p{N}_$]/u;
-const identAt = (state: EditorState, pos: number) =>
-  pos >= 0 && pos < state.doc.length && IDENT.test(state.sliceDoc(pos, pos + 1));
+const IDENT = /^[\p{L}\p{N}_$]$/u;
+
+/** Both UTF-16 offsets of a supplementary character have the same word membership. */
+function identAt(state: EditorState, pos: number): boolean {
+  if (pos < 0 || pos >= state.doc.length) return false;
+  const ch = state.sliceDoc(pos, pos + 1);
+  if (!/[\ud800-\udfff]/.test(ch)) return IDENT.test(ch);
+  const from = ch.charCodeAt(0) < 0xdc00 ? pos : pos - 1;
+  return from >= 0 && from + 2 <= state.doc.length && IDENT.test(state.sliceDoc(from, from + 2));
+}
 
 /** The identifier at or right before `pos`. */
 export function identifierAt(state: EditorState, pos: number): { from: number; to: number } | null {
@@ -449,11 +458,34 @@ function crossesGuard(state: EditorState, cur: Node, s: number, e: number): bool
 /** Comment lines directly above line `a` (a declaration's doc comment moves with it). */
 function leadingCommentStart(state: EditorState, a: number): number {
   while (a > 1) {
-    const n = statementStartingAt(state, a - 1);
-    if (!n || !/Comment/.test(n.type.name)) break;
+    let n = statementStartingAt(state, a - 1);
+    if (!n || !/Comment/.test(n.type.name)) {
+      // A doc comment spanning several lines, found from its last line, also behind `*/ // note`.
+      n = statementEndingOn(state, a - 1);
+      while (
+        n?.prevSibling &&
+        /Comment/.test(n.type.name) &&
+        /Comment/.test(n.prevSibling.type.name) &&
+        state.doc.lineAt(n.prevSibling.to).number === a - 1
+      )
+        n = n.prevSibling;
+      if (
+        !n ||
+        !/Comment/.test(n.type.name) ||
+        !isDocComment(state, n) ||
+        firstToken(state, state.doc.lineAt(n.from).number) !== n.from
+      )
+        break;
+    }
     a = state.doc.lineAt(n.from).number;
   }
   return a;
+}
+
+// A `/**` doc comment, except Rust's `/***`, which is a plain comment there.
+function isDocComment(state: EditorState, n: Node): boolean {
+  const head = state.sliceDoc(n.from, n.from + 4);
+  return /^\/\*\*(?!\/)/.test(head) && !(head === "/***" && state.facet(languageFacet)?.name === "rust");
 }
 
 export type StatementMove = { spec: TransactionSpec } | "noop" | "line";
@@ -571,7 +603,14 @@ export function planStatementMove(state: EditorState, up: boolean): StatementMov
   } else {
     s = b + 1;
     if (s > doc.lines) return "noop";
-    const next = statementStartingAt(state, s);
+    let next = statementStartingAt(state, s);
+    // A doc comment goes with the declaration below it; other comments are a step of their own, as in IDEA.
+    if (next && /Comment/.test(next.type.name) && isDocComment(state, next)) {
+      let decl = next.nextSibling;
+      while (decl && /Comment/.test(decl.type.name)) decl = decl.nextSibling;
+      // Only when moving back up would take the comment along too (no blank line in between).
+      if (decl && holdsGuard(decl) && leadingCommentStart(state, doc.lineAt(decl.from).number) <= s) next = decl;
+    }
     if (next && next.to > cur.to && holdsGuard(next)) e = doc.lineAt(next.to).number;
     else {
       e = s + 1;
@@ -1284,9 +1323,8 @@ export const toggleCase: Command = (view) => {
     const t = targets[state.selection.ranges.indexOf(r)];
     if (!t) return { range: r };
     const insert = caseOf(state, t.from, t.to, lower);
-    const range = r.empty
-      ? EditorSelection.range(t.from, t.from + insert.length)
-      : EditorSelection.range(r.anchor, r.head);
+    const end = t.from + insert.length;
+    const range = r.anchor > r.head ? EditorSelection.range(end, t.from) : EditorSelection.range(t.from, end);
     return { changes: { from: t.from, to: t.to, insert }, range };
   });
   view.dispatch(state.update(tr, { userEvent: "input.case" }));
@@ -1308,7 +1346,11 @@ export const cycleCase = (
   if (state.readOnly) return false;
   /** The `-`-joined name at or right before `pos`. */
   const nameAt = (pos: number): { from: number; to: number } | null => {
-    const char = (at: number) => at >= 0 && at < state.doc.length && NAME_CHAR.test(state.sliceDoc(at, at + 1));
+    const char = (at: number) => {
+      if (at < 0 || at >= state.doc.length) return false;
+      const line = state.doc.lineAt(at);
+      return NAME_CHAR.test(charAround(line.text, at - line.from));
+    };
     if (!char(pos) && !char(pos - 1)) return null;
     let from = pos;
     let to = pos;

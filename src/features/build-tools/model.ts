@@ -383,17 +383,17 @@ export function nodeLabel(node: BuildNode): string {
     case "goal":
       return `${node.plugin.prefix}:${node.goal}`;
     case "dependencies":
-      return "Dependencies";
+      return tx("Dependencies");
     case "dependency":
       return dependencyLabel(node.dependency);
     case "runConfigs":
-      return "Run Configurations";
+      return tx("Run Configurations");
     case "runConfig":
       return node.config.name;
     case "gradleProject":
       return node.project.name;
     case "tasks":
-      return "Tasks";
+      return tx("Tasks");
     case "taskGroup":
       return node.group;
     case "task":
@@ -408,14 +408,14 @@ export function nodeIcon(node: BuildNode): string {
     case "profile":
       return "maven-profiles";
     case "mavenProject":
-      return node.project.aggregated ? "maven-module" : "maven-project";
+      // Every Maven module shows the Maven logo, including aggregated submodules.
+      return "maven-project";
     case "lifecycle":
     case "plugins":
-    case "runConfigs":
     case "tasks":
       return "folder";
-    case "phase":
-      return "maven-goal";
+    case "runConfigs":
+      return node.configs[0]?.kind === "maven" ? "build-task" : "folder";
     case "plugin":
       return "maven-plugin";
     case "goal":
@@ -424,12 +424,13 @@ export function nodeIcon(node: BuildNode): string {
       return "folder-library";
     case "dependency":
       return "library";
-    case "runConfig":
-      return node.config.kind === "gradle" ? "build-task" : "maven-goal";
     case "gradleProject":
       return "file-gradle";
     case "taskGroup":
       return "build-task-group";
+    case "runConfig":
+      return node.config.kind === "maven" ? "file-maven" : "build-task";
+    case "phase":
     case "task":
       return "build-task";
   }

@@ -25,13 +25,13 @@ import {
 import {
   SERVICES_WINDOW,
   useServiceProviders,
-  useToolWindowShown,
+  usePaneShown,
   serviceProviders,
   type ServiceProviderContribution,
   type ServiceTreeItem,
   type ServiceItemAction,
 } from "@/workbench/contributions";
-import { useToolWindowLayout } from "@/workbench/toolwindows/store";
+import { useToolWindowPanelAnchor } from "@/workbench/toolwindows/store";
 import {
   addServiceMenu,
   clearProviderRoots,
@@ -102,6 +102,7 @@ function Row({
               iconSize={13}
               tone={a.tone}
               title={a.title}
+              shortcut={a.shortcut}
               disabled={a.disabled}
               tabIndex={-1}
               className={styles.rowActionBtn}
@@ -127,7 +128,7 @@ export function ServicesTreeView() {
   const selectedKey = useServicesTree((s) => s.selectedKey);
   const selectedKeys = useServicesTree((s) => s.selectedKeys);
   const expanded = useServicesTree((s) => s.expanded);
-  const anchor = useToolWindowLayout((s) => s.placements[SERVICES_WINDOW]?.anchor ?? "bottom");
+  const anchor = useToolWindowPanelAnchor(SERVICES_WINDOW, "bottom");
   const sideDocked = anchor !== "bottom";
   const orientation = sideDocked ? "vertical" : "horizontal";
   const addRef = useRef<HTMLButtonElement>(null);
@@ -175,9 +176,7 @@ export function ServicesTreeView() {
     });
   };
   const actions = [
-    // The detail pane owns lifecycle actions (a run configuration's Run / Debug / Stop);
-    // the tree toolbar keeps batch and reorder actions only.
-    ...selectionActions(selectedServices(selectedKeys, index), providers).filter((a) => a.toolbar !== false),
+    ...selectionActions(selectedServices(selectedKeys, index), providers),
     ...(selected && selectedKeys.size === 1 ? moveActions(selected.item) : []),
   ];
 
@@ -193,7 +192,7 @@ export function ServicesTreeView() {
 
   const Detail = owner?.detail;
   // A hidden tool window stays mounted: drop the pane so a log it follows stops.
-  const shown = useToolWindowShown();
+  const shown = usePaneShown();
   const add = shortcutLabel("services.addService");
 
   return (
@@ -201,29 +200,70 @@ export function ServicesTreeView() {
       {providers.map((p) => (
         <ProviderRoots key={p.id} provider={p} />
       ))}
+      <div className={styles.toolbar} role="toolbar" aria-label={tx("Services actions")}>
+        <IconButton
+          ref={addRef}
+          data-services-add
+          icon="plus"
+          size="small"
+          iconSize={16}
+          action="services.addService"
+          onClick={() => showAddServiceMenu(addRef.current)}
+        />
+        <span className={styles.sep} />
+        <IconButton
+          icon="expand-all"
+          size="small"
+          iconSize={16}
+          title="Expand All"
+          disabled={!roots.length}
+          onClick={() => setExpanded(new Set(expandableKeys(roots)))}
+        />
+        <IconButton
+          icon="collapse-all"
+          size="small"
+          iconSize={16}
+          title="Collapse All"
+          disabled={!roots.length}
+          onClick={() => setExpanded(new Set())}
+        />
+        <IconButton
+          ref={filterRef}
+          icon="filter"
+          size="small"
+          iconSize={16}
+          title="View Options"
+          disabled={!roots.length}
+          onClick={() => {
+            const r = filterRef.current?.getBoundingClientRect();
+            showContextMenu({ x: r?.left ?? 140, y: (r?.bottom ?? 100) + 2 }, viewFilterMenu());
+          }}
+        />
+        {actions.length > 0 && <span className={styles.sep} />}
+        {actions.map((a) => (
+          <IconButton
+            key={a.id}
+            icon={a.icon}
+            size="small"
+            iconSize={16}
+            tone={a.tone}
+            title={a.title}
+            shortcut={a.shortcut}
+            disabled={a.disabled}
+            onClick={a.run}
+          />
+        ))}
+      </div>
       {providers.map((p) => p.banner && <p.banner key={p.id} />)}
       {!roots.length ? (
-        <>
-          <div className={styles.toolbar} role="toolbar" aria-label={tx("Services actions")}>
-            <IconButton
-              ref={addRef}
-              data-services-add
-              icon="plus"
-              size="small"
-              iconSize={16}
-              action="services.addService"
-              onClick={() => showAddServiceMenu(addRef.current)}
-            />
-          </div>
-          <div className={styles.empty}>
-            <T>No services configured.</T>
-            <button type="button" className={styles.link} onClick={(e) => showAddServiceMenu(e.currentTarget)}>
-              <Icon name="plus" size={14} />
-              <T>Add service</T>
-              {add && <span className={styles.shortcut}>{add}</span>}
-            </button>
-          </div>
-        </>
+        <div className={styles.empty}>
+          <T>No services configured.</T>
+          <button type="button" className={styles.link} onClick={(e) => showAddServiceMenu(e.currentTarget)}>
+            <Icon name="plus" size={14} />
+            <T>Add service</T>
+            {add && <span className={styles.shortcut}>{add}</span>}
+          </button>
+        </div>
       ) : (
         <SplitGroup
           key={orientation}
@@ -232,128 +272,73 @@ export function ServicesTreeView() {
           storageKey={sideDocked ? "openidea.services.detailSplit.vertical" : "openidea.services.detailSplit"}
         >
           <SplitPanel id="services-items" defaultSize="30%" minSize={sideDocked ? "80px" : "160px"}>
-            {/* The toolbar lives in the tree pane, so the detail pane starts at the very top. */}
-            <div className={styles.treePane}>
-              <div className={styles.toolbar} role="toolbar" aria-label={tx("Services actions")}>
-                <IconButton
-                  ref={addRef}
-                  data-services-add
-                  icon="plus"
-                  size="small"
-                  iconSize={16}
-                  action="services.addService"
-                  onClick={() => showAddServiceMenu(addRef.current)}
-                />
-                <span className={styles.sep} />
-                <IconButton
-                  icon="expand-all"
-                  size="small"
-                  iconSize={16}
-                  title="Expand All"
-                  disabled={!roots.length}
-                  onClick={() => setExpanded(new Set(expandableKeys(roots)))}
-                />
-                <IconButton
-                  icon="collapse-all"
-                  size="small"
-                  iconSize={16}
-                  title="Collapse All"
-                  disabled={!roots.length}
-                  onClick={() => setExpanded(new Set())}
-                />
-                <IconButton
-                  ref={filterRef}
-                  icon="filter"
-                  size="small"
-                  iconSize={16}
-                  title="View Options"
-                  disabled={!roots.length}
-                  onClick={() => {
-                    const r = filterRef.current?.getBoundingClientRect();
-                    showContextMenu({ x: r?.left ?? 140, y: (r?.bottom ?? 100) + 2 }, viewFilterMenu());
-                  }}
-                />
-                {actions.length > 0 && <span className={styles.sep} />}
-                {actions.map((a) => (
-                  <IconButton
-                    key={a.id}
-                    icon={a.icon}
-                    size="small"
-                    iconSize={16}
-                    title={a.title}
-                    disabled={a.disabled}
-                    onClick={a.run}
-                  />
-                ))}
-              </div>
-              <div className={styles.tree}>
-                <Tree<ServiceTreeItem>
-                  key={location}
-                  focusContext={SERVICES_VIEW_FOCUS}
-                  reorder={reorder}
-                  roots={roots}
-                  getKey={(n) => n.key}
-                  getLabel={(n) => n.label}
-                  getAriaLabel={(n) => (n.detail ? `${n.label} ${n.detail}` : n.label)}
-                  getChildren={(n) => n.children}
-                  isExpandable={(n) => !!n.children?.length || !!n.expandable}
-                  expanded={expanded}
-                  onExpandedChange={(next, node, open) => {
-                    useServicesTree.setState({ expanded: next });
-                    providers.find((p) => p.id === index.get(node.key)?.provider)?.expand?.(node, open);
-                  }}
-                  selected={selectedKeys}
-                  onSelectionChange={(keys, lead) => {
-                    const selectedKey = keys.size ? (lead?.key ?? null) : null;
-                    const changed = selectedKey !== useServicesTree.getState().selectedKey;
-                    useServicesTree.setState({ selectedKeys: keys, selectedKey });
-                    if (lead && changed) providers.find((p) => p.id === index.get(lead.key)?.provider)?.select?.(lead);
-                  }}
-                  renderNode={(n, state) => {
-                    const providerId = index.get(n.key)?.provider;
-                    const rowButtons = providers.find((p) => p.id === providerId)?.rowActions?.(n) ?? [];
-                    return (
-                      <Row
-                        item={n}
-                        state={state}
-                        actions={rowButtons}
-                        onSelect={(target) =>
-                          useServicesTree.setState({ selectedKey: target.key, selectedKeys: new Set([target.key]) })
-                        }
-                      />
+            <div className={styles.tree}>
+              <Tree<ServiceTreeItem>
+                key={location}
+                focusContext={SERVICES_VIEW_FOCUS}
+                reorder={reorder}
+                roots={roots}
+                getKey={(n) => n.key}
+                getLabel={(n) => n.label}
+                getAriaLabel={(n) => (n.detail ? `${n.label} ${n.detail}` : n.label)}
+                getChildren={(n) => n.children}
+                isExpandable={(n) => !!n.children?.length || !!n.expandable}
+                expanded={expanded}
+                onExpandedChange={(next, node, open) => {
+                  useServicesTree.setState({ expanded: next });
+                  providers.find((p) => p.id === index.get(node.key)?.provider)?.expand?.(node, open);
+                }}
+                selected={selectedKeys}
+                onSelectionChange={(keys, lead) => {
+                  const selectedKey = keys.size ? (lead?.key ?? null) : null;
+                  const changed = selectedKey !== useServicesTree.getState().selectedKey;
+                  useServicesTree.setState({ selectedKeys: keys, selectedKey });
+                  if (lead && changed) providers.find((p) => p.id === index.get(lead.key)?.provider)?.select?.(lead);
+                }}
+                renderNode={(n, state) => {
+                  const providerId = index.get(n.key)?.provider;
+                  const rowButtons = providers.find((p) => p.id === providerId)?.rowActions?.(n) ?? [];
+                  return (
+                    <Row
+                      item={n}
+                      state={state}
+                      actions={rowButtons}
+                      onSelect={(target) =>
+                        useServicesTree.setState({ selectedKey: target.key, selectedKeys: new Set([target.key]) })
+                      }
+                    />
+                  );
+                }}
+                onActivate={(n) => {
+                  const p = index.get(n.key);
+                  providers.find((x) => x.id === p?.provider)?.activate?.(n);
+                }}
+                onJumpToSource={(n) => {
+                  const p = providers.find((x) => x.id === index.get(n.key)?.provider);
+                  if (p?.jumpToSource) p.jumpToSource(n);
+                  else p?.activate?.(n);
+                }}
+                onContextMenu={(n, keys, e) => {
+                  e.preventDefault();
+                  if (!n) {
+                    showContextMenu({ x: e.clientX, y: e.clientY }, addServiceMenu(providers));
+                    return;
+                  }
+                  useServicesTree.setState({ selectedKeys: keys, selectedKey: n.key });
+                  const items = selectionMenu(selectedServices(keys, index), providers);
+                  const moves = keys.size === 1 ? moveActions(n) : [];
+                  if (moves.length)
+                    items.push(
+                      { kind: "separator" },
+                      ...moves.map((a) => ({ label: a.title, icon: a.icon, disabled: a.disabled, run: a.run })),
                     );
-                  }}
-                  onActivate={(n) => {
-                    const p = index.get(n.key);
-                    providers.find((x) => x.id === p?.provider)?.activate?.(n);
-                  }}
-                  onJumpToSource={(n) => {
-                    const p = providers.find((x) => x.id === index.get(n.key)?.provider);
-                    if (p?.jumpToSource) p.jumpToSource(n);
-                    else p?.activate?.(n);
-                  }}
-                  onContextMenu={(n, keys, e) => {
-                    e.preventDefault();
-                    if (!n) {
-                      showContextMenu({ x: e.clientX, y: e.clientY }, addServiceMenu(providers));
-                      return;
-                    }
-                    useServicesTree.setState({ selectedKeys: keys, selectedKey: n.key });
-                    const items = selectionMenu(selectedServices(keys, index), providers);
-                    const moves = keys.size === 1 ? moveActions(n) : [];
-                    if (moves.length)
-                      items.push(
-                        { kind: "separator" },
-                        ...moves.map((a) => ({ label: a.title, icon: a.icon, disabled: a.disabled, run: a.run })),
-                      );
 
-                    if (items.length) showContextMenu({ x: e.clientX, y: e.clientY }, items);
-                  }}
-                  speedSearch
-                  aria-label="Services"
-                  className={styles.tree}
-                />
-              </div>
+                  if (items.length) showContextMenu({ x: e.clientX, y: e.clientY }, items);
+                }}
+                speedSearch
+                aria-label="Services"
+                className={styles.tree}
+              />
             </div>
           </SplitPanel>
           <SplitHandle />

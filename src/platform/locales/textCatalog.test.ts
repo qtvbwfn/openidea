@@ -141,12 +141,15 @@ const UNTRANSLATED = new Set<string>([
   "GOTOOLCHAIN",
   "GOWORK",
   "go1.22",
+  "_test.go",
   "integration debug",
   "loopvar,rangefunc",
   // SSH and run-target placeholders
   "SSH",
   "WSL",
   "example.com",
+  // The WebDAV settings username placeholder.
+  "user@example.com",
   "java",
   "node",
   "php",
@@ -296,6 +299,7 @@ const UNTRANSLATED = new Set<string>([
   "git pull --rebase",
   "go env GOPATH",
   "java.lang.IllegalStateException, com.example.Outer$Failure",
+  "System.IO.IOException",
   "kebab-case",
   "KEY=value; OTHER=value",
   "main.py",

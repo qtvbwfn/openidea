@@ -355,7 +355,7 @@ impl crate::Host {
             let previous = project.trusted.swap(trusted, std::sync::atomic::Ordering::AcqRel);
             // Notify workspace windows when an attached-only member's trust changes, even if the
             // container window's own `window_trusted` boolean did not flip.
-            if let Ok(Some(workspace)) = ide_workspace::workspace::Workspace::load(&project.root) {
+            if let Ok(Some(workspace)) = Self::in_place(|| ide_workspace::workspace::Workspace::load(&project.root)) {
                 let mut known = project.member_trust.write();
                 let current_members: std::collections::BTreeSet<PathBuf> =
                     workspace.projects.into_iter().filter(|m| m != &project.root).collect();
@@ -405,7 +405,14 @@ impl crate::Host {
             }
             // Before anything runs `git` (a `/usr/bin` shim that follows `DEVELOPER_DIR`): set or cleared.
             crate::xcode_env::apply(&project);
-            project.repos();
+            // Restricted Mode decides which mailmaps the Log and the Git metadata watch follow.
+            let repos = project.repos();
+            if let Some(watch) = &project.git_metadata {
+                watch.set_repos(repos.all(), &project.root);
+            }
+            for repo in repos.all() {
+                project.sink.emit(ide_core::IdeEvent::MailmapChanged { root: repo.root().to_path_buf().into() });
+            }
             if trusted {
                 if let Some(cmd) = self.environment.project_opened(&project.root, &project.sink) {
                     self.environment.spawn_post_start(cmd, project.root.clone(), project.sink.clone());
